@@ -32,6 +32,7 @@ ledger.js                # THE allocation ledger - sole owner of dedicated_balan
 lib/
   mutex.js               # createMutex / createKeyedMutex - the only locking primitive
   counter-source.js      # NUT-13 deterministic counters - atomic per-keyset reservation
+  melt-poll.js           # NUT-05 quote polling - resolves an ambiguous melt
   instance-lock.js       # PID-file guard: one NUTbits process per state backend
   config-validate.js     # Corrects and reports bad env values before first use
 test/                    # node:test suites - `npm test`, no dependencies, no mint needed

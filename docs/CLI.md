@@ -107,8 +107,8 @@ The CLI connects automatically. When NUTbits starts, it creates a local socket a
 | Command | What it does |
 |---------|-------------|
 | `nutbits` | Interactive TUI dashboard |
-| `nutbits status` | Quick status overview |
-| `nutbits balance` | Per-mint balance breakdown |
+| `nutbits status` | Quick status overview, including payments awaiting reconciliation |
+| `nutbits balance` | Per-mint breakdown, plus allocated and spendable |
 | `nutbits history` | Recent transactions |
 | `nutbits connections` | List NWC connections |
 | `nutbits fees` | Service fee revenue |

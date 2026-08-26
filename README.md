@@ -114,6 +114,8 @@ All settings in `.env` (see `.env.example`):
 | `NUTBITS_INVOICE_CHECK_MAX_RETRIES` | `60` | Max retries for pending invoice checks |
 | `NUTBITS_INVOICE_CHECK_INTERVAL_SECS` | `20` | Seconds between pending invoice checks |
 | `NUTBITS_FETCH_TIMEOUT_MS` | `15000` | Timeout for mint API requests |
+| `NUTBITS_MINT_TIMEOUT_MS` | `60000` | Give up on a single mint call after this long. Without it, one unresponsive mint blocks every payment to it |
+| `NUTBITS_MELT_POLL_BUDGET_MS` | `30000` | How long to ask the mint what happened to a payment whose outcome is unclear, before leaving it for reconciliation |
 
 ### Management API
 
@@ -280,6 +282,10 @@ Want to add your app to the NUTbits deeplink registry? See **[DEEPLINK-APPS.md](
 ## Security
 
 - Dedicated connections by default (isolated balance, external apps never touch the main wallet)
+- Allocation ledger: funds are committed before a payment and settled after, so concurrent payments cannot overspend an allocation or reach into the shared pool
+- Unknown payment outcomes resolved against the mint (NUT-05), and never guessed: if the mint will not say, the sats stay committed and are reported for reconciliation
+- Atomic NUT-13 counter reservation, so two operations can never derive the same blinded message
+- Single-instance guard: a second process on the same state backend is refused at boot
 - Encrypted state persistence (AES-256-GCM + scrypt, N=65536)
 - Event deduplication across relays (prevents double-payments)
 - Per-payment and daily spend limits (global + per-connection)

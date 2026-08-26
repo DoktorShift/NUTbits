@@ -41,6 +41,33 @@ Each part does what it's best at: LNbits manages wallets and users, the mint han
   <img src="../assets/Inline_Explaining/inline_how-it-works-receive.svg" alt="Receive payment sequence" width="100%">
 </p>
 
+## How Your Balances Stay Straight
+
+NUTbits holds **one pool** of ecash. A dedicated connection's balance is a claim
+on part of that pool, not a separate purse, so the claim is worth exactly what
+enforces it. One component does that enforcing: the ledger.
+
+Two rules make it hold:
+
+**Funds are committed before a payment, not deducted after it.** When a payment
+starts, its sats are set aside immediately. If a second payment arrives while the
+first is still in flight, the sats it would need are already spoken for and it is
+refused. Deducting afterwards would let both payments pass the same check and
+both go out.
+
+**The mint is asked what happened.** A Lightning payment can end in three ways,
+not two: it worked, it definitely did not, or nobody answered. Only the first two
+are safe to act on. When a melt is left hanging, NUTbits asks the mint about the
+quote (NUT-05) rather than guessing. If the mint will not say, the sats stay
+committed and `nutbits status` reports a payment awaiting reconciliation, because
+handing them back would let the same ecash be spent twice.
+
+This is why the wallet reports two figures. **Total** is every sat in the pool.
+**Spendable** is what you can actually send right now: the total, minus what is
+allocated to dedicated connections, minus anything committed to a payment in
+flight. The CLI, TUI and GUI all gate on spendable, so they never offer a payment
+the wallet will refuse.
+
 ## What Does This Unlock?
 
 NUTbits adds **Cashu ecash** as a new funding option for LNbits. Instead of connecting LNbits directly to a Lightning node, you can connect it to a Cashu mint, and the mint takes care of Lightning routing.
