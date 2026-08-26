@@ -137,6 +137,14 @@ the ONLY code permitted to write `dedicated_balance_msat`. It holds:
   releases, and anything else HOLDS - an unknown outcome keeps the funds
   committed, because handing them back would let them be spent twice if the
   melt did in fact settle.
+- **Ask the mint before holding.** A melt quote outlives the melt request
+  (NUT-05), so an ambiguous outcome is polled with `checkMeltQuoteBolt11` for
+  `NUTBITS_MELT_POLL_BUDGET_MS` before it becomes a hold - see
+  `lib/melt-poll.js`. PAID settles, UNPAID releases and restores the proofs,
+  and only a mint that will not answer leaves an operator to resolve it.
+  **Proofs go back into the store only when nothing was spent**: restoring
+  ecash the mint has already spent inflates the balance, and the failure lands
+  on some unrelated payment much later.
 - **One lock, never held across a mint call.** The ledger's mutex guards only
   read-modify-writes. `withPaymentLock` (per mint) separately guards proof
   selection. Lock order is always ledger → store; never take a ledger lock
