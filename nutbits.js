@@ -23,6 +23,7 @@ import { startApiServer } from './api/server.js';
 import { createLedger } from './ledger.js';
 import { createKeyedMutex } from './lib/mutex.js';
 import { createInstanceLock, lockPathFor } from './lib/instance-lock.js';
+import { pollMeltQuote, meltOutcomeFromPoll } from './lib/melt-poll.js';
 import { validateConfig } from './lib/config-validate.js';
 import bolt11Lib from 'bolt11';
 import crypto from 'crypto';
@@ -42,6 +43,7 @@ var config = {
     checkInterval:   Number(process.env.NUTBITS_INVOICE_CHECK_INTERVAL_SECS || 20),
     fetchTimeout:    Number(process.env.NUTBITS_FETCH_TIMEOUT_MS || 15000),
     mintTimeout:     Number(process.env.NUTBITS_MINT_TIMEOUT_MS || 60000),
+    meltPollBudget:  Number(process.env.NUTBITS_MELT_POLL_BUDGET_MS || 30000),
     maxPaymentSats:  Number(process.env.NUTBITS_MAX_PAYMENT_SATS || 0),
     dailyLimitSats:  Number(process.env.NUTBITS_DAILY_LIMIT_SATS || 0),
     healthCheckInterval: Number(process.env.NUTBITS_HEALTH_CHECK_INTERVAL_MS || 60000),
@@ -199,12 +201,17 @@ var mintManager = {
 // Racing a timer does not cancel the request; it stops waiting for it. That is
 // exactly the ambiguous case the ledger already models: the funds stay
 // committed until an operator resolves them.
-var withMintTimeout = (promise, label) => {
+//
+// `timeoutMs` bounds one call more tightly than the global allowance. The melt
+// quote poll spends a fixed budget over several calls, so each gets what is
+// left of it - otherwise the last call could outlast the budget it belongs to.
+var withMintTimeout = (promise, label, timeoutMs) => {
+    var limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : config.mintTimeout;
     var timer;
     var timeout = new Promise((_, reject) => {
         timer = setTimeout(
-            () => reject(Object.assign(new Error(`${label} timed out after ${config.mintTimeout}ms`), { mintTimeout: true })),
-            config.mintTimeout
+            () => reject(Object.assign(new Error(`${label} timed out after ${limit}ms`), { mintTimeout: true })),
+            limit
         );
     });
     return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
@@ -774,6 +781,89 @@ var nutbits = {
                 await nutbits.refreshBalance();
             };
 
+            // ── Ambiguous melt: ask the mint (NUT-05) ──────────────────────
+            //
+            // Past this point the proofs are already at the mint, so "we do not
+            // know" is expensive: the ledger holds the funds until an operator
+            // resolves them by hand. But the melt quote outlives the melt
+            // request, and its state is the mint's own account of what
+            // happened - so ask, and only what the mint will not answer stays a
+            // hold.
+            //
+            // `fallbackRestore` is what this caller would have done unasked. It
+            // applies ONLY when no poll produced a state at all: a mint that
+            // answers PENDING has told us it holds the proofs, and handing them
+            // back then is the very hazard this exists to close.
+            var resolveAmbiguousMelt = async (reason, fallbackRestore) => {
+                var poll = await pollMeltQuote({
+                    // Each read is capped by what is left of the budget as well
+                    // as the usual per-call bound, so the loop cannot outlast
+                    // the budget - it runs with the per-mint payment lock held.
+                    check: remainingMs => withMintTimeout(
+                        payWallet.checkMeltQuoteBolt11(meltQuote.quote),
+                        'melt quote check',
+                        Math.min(config.mintTimeout, remainingMs)
+                    ),
+                    budgetMs: config.meltPollBudget,
+                });
+                var decision = meltOutcomeFromPoll(poll, fallbackRestore);
+
+                if (decision.settled === true) {
+                    // The mint spent the proofs. Change from an overpaid fee
+                    // reserve came back as blinded signatures we can no longer
+                    // unblind - the melt call that held the blinding factors is
+                    // gone - so everything handed over is recorded as spent.
+                    // Understating it would let the difference be spent twice;
+                    // the change is still recoverable with `nutbits restore`.
+                    //
+                    // The cache refresh is swallowed on purpose: this answer is
+                    // the only record that the money moved, and losing it to a
+                    // failed store read would hold funds that are already gone.
+                    try { await nutbits.refreshBalance(); } catch (refreshErr) {
+                        log.warn('balance refresh failed after a polled melt', { error: refreshErr.message });
+                    }
+                    log.warn('melt resolved as PAID by quote poll - proofs NOT restored', {
+                        mint: payMintUrl, quote: meltQuote.quote, polls: poll.polls,
+                        sats: sumProofs(send), reason,
+                    });
+                    return {
+                        success: true,
+                        settled: true,
+                        preimage: poll.quote?.payment_preimage ?? null,
+                        spent_msat: sumProofs(send) * 1000,
+                        fees_paid: (totalNeeded - amountSats) * 1000,
+                    };
+                }
+
+                if (decision.restore) await restoreProofs(send);
+
+                if (decision.settled === false) {
+                    log.info('melt resolved as UNPAID by quote poll - proofs restored', {
+                        mint: payMintUrl, quote: meltQuote.quote, polls: poll.polls, reason,
+                    });
+                    return {
+                        success: false,
+                        settled: false,
+                        error: `${reason} (the mint reports the melt quote UNPAID)`,
+                    };
+                }
+
+                log.error('CRITICAL: melt outcome still unknown after polling the quote', {
+                    mint: payMintUrl,
+                    quote: meltQuote.quote,
+                    state: poll.state || 'no answer',
+                    polls: poll.polls,
+                    pollError: poll.error,
+                    sats: sumProofs(send),
+                    proofs: send.length,
+                    restored: decision.restore,
+                    action: decision.restore
+                        ? 'check the mint, then resolve the held payment'
+                        : 'check the mint, then recover with: nutbits restore',
+                });
+                return { success: false, settled: null, error: reason };
+            };
+
             try {
                 var meltResult = await withMintTimeout(payWallet.meltProofsBolt11(meltQuote, send), 'melt');
                 if (meltResult.quote.state === 'PAID') {
@@ -801,41 +891,45 @@ var nutbits = {
                 // `settled` tells the ledger whether the money moved:
                 //   true  - it did          false - it definitely did not
                 //   null  - we do not know, so the funds stay committed
-                // Only UNPAID is a definite no. PENDING and anything else mean
-                // the melt may still be in progress at the mint.
-                var definitelyUnpaid = meltResult.quote.state === 'UNPAID';
-                await restoreProofs(send);
-                if (!definitelyUnpaid) {
-                    log.error('melt outcome unknown - mint reported neither PAID nor UNPAID', {
-                        state: meltResult.quote.state, mint: payMintUrl,
-                    });
+                // UNPAID is the mint's own definite no and needs no second
+                // opinion. Anything else - PENDING included - used to restore
+                // the proofs on a melt the mint had just said it was still
+                // working on; now the quote settles it, and the proofs stay
+                // gone unless the mint says otherwise.
+                if (meltResult.quote.state === 'UNPAID') {
+                    await restoreProofs(send);
+                    return {
+                        success: false,
+                        settled: false,
+                        error: `mint reported quote state: ${meltResult.quote.state}`,
+                    };
                 }
-                return {
-                    success: false,
-                    settled: definitelyUnpaid ? false : null,
-                    error: `mint reported quote state: ${meltResult.quote.state}`,
-                };
+                log.error('melt outcome unknown - mint reported neither PAID nor UNPAID', {
+                    state: meltResult.quote.state, mint: payMintUrl,
+                });
+                return await resolveAmbiguousMelt(`mint reported quote state: ${meltResult.quote.state}`, false);
             } catch (e) {
                 // On a TIMEOUT the melt is known to be in flight, so the proofs
                 // must not come back: re-adding proofs the mint is about to spend
                 // would overstate the balance and fail later payments for reasons
-                // nobody can explain. They are recoverable from the seed
-                // (NUT-13) once the operator has checked the mint.
+                // nobody can explain. Racing a timer never cancelled the request,
+                // only stopped waiting for it - so the quote is the one place
+                // that can still say how it ended.
                 if (e.mintTimeout) {
-                    log.error('CRITICAL: melt timed out with proofs in flight - NOT restoring', {
+                    log.error('melt timed out with proofs in flight - asking the mint', {
                         mint: payMintUrl,
                         sats: sumProofs(send),
                         proofs: send.length,
-                        action: 'check the mint, then recover with: nutbits restore',
                     });
-                    return { success: false, settled: null, error: e.message };
+                    return await resolveAmbiguousMelt(e.message, false);
                 }
-                // Any other throw is ambiguous too, but the melt may never have
-                // been sent - proofs are restored as before, and the ledger keeps
-                // an equal amount committed to offset a wrong restore.
-                log.error('melt failed, restoring proofs', { error: e.message, stack: e.stack, name: e.name, status: e.status, code: e.code });
-                await restoreProofs(send);
-                return { success: false, settled: null, error: e.message };
+                // Any other throw is ambiguous too, and the melt may never have
+                // been sent - which is why this is the one path that still falls
+                // back to restoring. It asks first: the throw can also come from
+                // the change handling AFTER a paid melt, and restoring there
+                // hands back ecash the mint has already spent.
+                log.error('melt failed, resolving against the melt quote', { error: e.message, stack: e.stack, name: e.name, status: e.status, code: e.code });
+                return await resolveAmbiguousMelt(e.message, true);
             }
         });
     },
