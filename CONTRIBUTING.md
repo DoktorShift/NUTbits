@@ -96,6 +96,7 @@ NUTbits has three interfaces that share the same API. **A change in one place ca
 
 **Checklist:**
 
+- [ ] `npm test` — the test suite passes (no mint or relay needed)
 - [ ] `npm start` — service boots without errors
 - [ ] **CLI:** `nutbits status` / `nutbits connections` — commands work
 - [ ] **TUI:** `nutbits` — dashboard loads, panels render, menu navigates
@@ -107,7 +108,7 @@ NUTbits has three interfaces that share the same API. **A change in one place ca
 **What to watch for:**
 - API response shape changes break the GUI and TUI (they parse the JSON)
 - New fields need to be added to CLI tables, TUI panels, AND GUI views
-- Dedicated vs shared balance logic must be consistent across all paths
+- Dedicated vs shared balance logic must be consistent across all paths - and every balance change goes through `ledger.js`, never inline (see docs/AGENTS.md)
 
 
 ## Open Backlog
@@ -122,7 +123,7 @@ Things we'd love help with, from quick wins to big projects:
 ### Features
 - **NUT-15** — multi-path payments (split across mints)
 - **NUT-25 / BOLT12** — support for BOLT12 offers
-- **Tests** — unit tests for store backends, integration tests for payment flows
+- **Tests** — unit tests for store backends, integration tests for payment flows (`test/` and `npm test` exist now; the ledger is covered, the stores are not)
 - **Relay pooling** — shared WebSocket pool instead of per-connection (see `docs/BACKLOG-relay-pooling.md`)
 
 ### Design & UX
