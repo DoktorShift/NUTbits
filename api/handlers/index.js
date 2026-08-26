@@ -191,7 +191,10 @@ export function registerHandlers(router, ctx) {
                 motd: mintInfo?.motd || null,
                 healthy: mintManager.mintHealth.get(mintManager.activeMintUrl)?.healthy ?? true,
             },
-            balance_sats: await nutbits.getBalance(),
+            // All-mints, like /api/v1/balance's total_sats and every ledger
+            // figure below it. It used to be active-mint only, which let
+            // spendable_sats read HIGHER than balance_sats on a multi-mint wallet.
+            balance_sats: Math.floor(ledgerSnapshot.pool_msat / 1000),
             // Total is the whole pool; spendable is what the operator may
             // actually send, with dedicated allocations and in-flight payments
             // taken out. The CLI, TUI and GUI gate on spendable.
@@ -247,12 +250,73 @@ export function registerHandlers(router, ctx) {
         };
     });
 
+    // ── GET /api/v1/ledger ───────────────────────────────────────────
+    // The allocation ledger in full, including payments still in flight.
+    // `held` payments are the ones whose outcome the mint never confirmed:
+    // their funds stay committed on purpose, and only an operator who has
+    // checked the mint can say which way they went.
+
+    router.get('/api/v1/ledger', async () => {
+        var snap = await ledger.snapshot();
+        return {
+            pool_sats: Math.floor(snap.pool_msat / 1000),
+            allocated_sats: Math.floor(snap.allocated_msat / 1000),
+            reserved_sats: Math.ceil(snap.reserved_msat / 1000),
+            spendable_sats: Math.floor(snap.spendable_msat / 1000),
+            in_flight: snap.in_flight.map(r => ({
+                id: r.id,
+                connection: r.pubkey,
+                sats: r.sats,
+                held: r.held,
+                reason: r.reason,
+                age_seconds: Math.floor(r.age_ms / 1000),
+            })),
+            held_count: snap.held_count,
+        };
+    });
+
+    // ── POST /api/v1/ledger/holds/:id/resolve ────────────────────────
+    // Settle or return a held payment once the operator has checked the mint.
+    // Without this the funds stay committed until the process restarts - and a
+    // restart drops the reservation silently, which is the wrong answer.
+
+    router.post('/api/v1/ledger/holds/:id/resolve', async ({ params, body }) => {
+        var id = Number(params.id);
+        if (!Number.isInteger(id)) throw apiError(400, 'invalid reservation id');
+        if (typeof body?.settled !== 'boolean') throw apiError(400, 'settled must be true or false');
+
+        var spentMsat;
+        if (body.settled && body.spent_sats !== undefined) {
+            var spentSats = Number(body.spent_sats);
+            if (!Number.isFinite(spentSats) || spentSats < 0) throw apiError(400, 'spent_sats must be a non-negative number');
+            spentMsat = Math.floor(spentSats) * 1000;
+        }
+
+        var outcome;
+        try {
+            outcome = await ledger.resolveHold(id, body.settled, spentMsat);
+        } catch (e) {
+            throw ledgerError(e);
+        }
+
+        log.warn('API: held payment resolved by operator', { id, settled: outcome.settled });
+        return {
+            id,
+            settled: outcome.settled,
+            debited_sats: Math.floor(outcome.spentMsat / 1000),
+        };
+    });
+
     // ── GET /api/v1/connections ──────────────────────────────────────
 
     router.get('/api/v1/connections', async () => {
         var all = await store.getAllConnections();
         var list = [];
         var idx = 1;
+        // Shared connections hold no allocation; their balance IS the shared
+        // pot. Reading it live avoids the stale `balance` field, which only
+        // ever tracked anything on the file backend and by aliasing at that.
+        var sharedMsat = (await ledger.snapshot()).spendable_msat;
         for (var [pk, info] of Object.entries(all)) {
             if (pk === '__api__') continue;
             if (info.revoked) continue;
@@ -262,7 +326,7 @@ export function registerHandlers(router, ctx) {
                 app_pubkey: pk,
                 label: info.label || `connection-${idx - 1}`,
                 permissions: info.permissions || [],
-                balance_msat: info.balance || 0,
+                balance_msat: info.dedicated ? (info.dedicated_balance_msat || 0) : sharedMsat,
                 tx_count: txCount,
                 relay: info.relay,
                 created_at: info.created_at || null,
@@ -319,7 +383,6 @@ export function registerHandlers(router, ctx) {
 
     // ── POST /api/v1/connections ─────────────────────────────────────
 
-    // Mutex for connection creation to prevent key-diff races
     
     router.post('/api/v1/connections', async ({ body }) => {
         if (!body?.label) throw apiError(400, 'label is required');
@@ -504,7 +567,7 @@ export function registerHandlers(router, ctx) {
 
         // 0 or omitted = withdraw everything that is not committed to a payment
         // still in flight. The ledger is the authority on that figure.
-        if (amountSats <= 0) amountSats = Math.floor((await ledger.balanceFor(pubkey)) / 1000);
+        if (amountSats <= 0) amountSats = Math.floor((await ledger.withdrawableFor(pubkey)) / 1000);
         if (amountSats <= 0) throw apiError(400, 'nothing to withdraw');
 
         var newBalanceMsat;
@@ -1133,8 +1196,10 @@ export function registerHandlers(router, ctx) {
         // the funds backing a dedicated connection's balance.
         var result;
         try {
-            result = await ledger.withReservation('__api__', totalNeeded * 1000, async () => {
-                var paid = await nutbits.payInvoice(invoiceToPay);
+            result = await ledger.withReservation('__api__', totalNeeded * 1000, async committedMsat => {
+                // The service fee never leaves the proof pool, so it is not part
+                // of what the melt itself may cost.
+                var paid = await nutbits.payInvoice(invoiceToPay, '__api__', committedMsat - (serviceFee * 1000));
                 return {
                     settled: paid.success ? true : paid.settled,
                     spentMsat: paid.success ? (amountSats * 1000) + (paid.fees_paid || 0) + (serviceFee * 1000) : 0,
@@ -1169,6 +1234,13 @@ export function registerHandlers(router, ctx) {
             service_fee: serviceFee * 1000,
             err_msg: result.error || null,
         });
+
+        // The transaction is recorded either way, but a failure must surface as
+        // an HTTP error: no client inspects `success`, so returning 200 renders
+        // a failed payment as a successful one.
+        if (!result.success) {
+            throw apiError(502, `payment failed: ${result.error || 'unknown error'}`);
+        }
 
         var newBalance = await nutbits.getBalance();
         var response = {

@@ -264,7 +264,11 @@ describe('withReservation', () => {
         // Funds stay committed - the melt may have reached the mint.
         var snap = await ledger.snapshot();
         assert.equal(snap.held_count, 1);
-        assert.equal(sats(snap.reserved_msat), 500);
+        assert.equal(sats(snap.all_reserved_msat), 500);
+        // Committed out of alice's OWN allocation, so it is not also withheld
+        // from the shared pot - that would charge the operator for it too.
+        assert.equal(snap.reserved_msat, 0);
+        assert.equal(sats(await ledger.balanceFor('alice')), 500);
         assert.equal(connections.alice.dedicated_balance_msat, 1000 * 1000);
     });
 
@@ -285,6 +289,51 @@ describe('withReservation', () => {
         var snap = await ledger.snapshot();
         assert.equal(snap.in_flight.length, 1, 'only the unknown-outcome payment is still committed');
         assert.equal(snap.in_flight[0].held, true);
+    });
+});
+
+// ── Overspend protection ───────────────────────────────────────────────────
+// The reservation is sized from a percentage estimate; the mint quotes its own
+// fee reserve. If the actual spend exceeds the commitment, the pool shrinks by
+// more than the allocation does - and the difference comes out of somebody
+// else's backing.
+
+describe('overspend protection', () => {
+    test('the payment is told what was committed, so it can refuse to exceed it', async () => {
+        var { ledger } = setup({
+            poolSats: 10_000,
+            connections: { alice: dedicatedConn(1000) },
+            feeReservePct: 0.01,
+        });
+
+        var seen = null;
+        await ledger.withReservation('alice', 500 * 1000, async committedMsat => {
+            seen = committedMsat;
+            return { settled: false };
+        });
+
+        // ceil(500000 / 0.99) - the gross, not the net.
+        assert.equal(seen, Math.ceil(500 * 1000 / 0.99));
+        assert.ok(seen > 500 * 1000, 'the ceiling includes the fee reserve');
+    });
+
+    test('settle never refuses, whatever amount it is handed', async () => {
+        var { ledger, connections, log } = setup({
+            poolSats: 10_000,
+            connections: { alice: dedicatedConn(1000) },
+        });
+
+        // A negative or fractional amount used to throw BEFORE the reservation
+        // was deleted, stranding it with no way to clear it - strictly worse
+        // than recording an estimate, because the money has already moved.
+        for (var bad of [-1000, 1.5, NaN, undefined]) {
+            var id = await ledger.reserve('alice', 100 * 1000);
+            await ledger.settle(id, bad);
+            var snap = await ledger.snapshot();
+            assert.equal(snap.all_reserved_msat, 0, `settle(${bad}) must still clear the reservation`);
+        }
+        assert.equal(log.entries.error.length, 4, 'and each fallback is logged');
+        assert.equal(sats(connections.alice.dedicated_balance_msat), 600, 'falls back to the reserved amount');
     });
 });
 
@@ -325,15 +374,27 @@ describe('pool accounting', () => {
         await rejects(ledger.reserve('alice', 500 * 1000), 'INSUFFICIENT_BALANCE', 'pool');
     });
 
-    test('a dedicated reservation also blocks the shared pot while in flight', async () => {
-        var { ledger } = setup({
+    test('a dedicated payment in flight does not shrink the shared pot', async () => {
+        var { ledger, connections } = setup({
             poolSats: 1000,
             connections: { alice: dedicatedConn(500), ops: sharedConn() },
         });
 
-        await ledger.reserve('alice', 500 * 1000);
-        // 1000 pool - 500 allocated - 500 reserved = 0 for the shared pot.
-        await rejects(ledger.reserve('ops', 1 * 1000), 'INSUFFICIENT_BALANCE', 'pool');
+        var id = await ledger.reserve('alice', 500 * 1000);
+
+        // Alice is spending her OWN 500. The operator's 500 is untouched, and
+        // must stay spendable - charging the shared pot as well would subtract
+        // the same payment twice.
+        assert.equal(sats(await ledger.balanceFor('ops')), 500);
+        await ledger.reserve('ops', 500 * 1000);
+
+        // And the pool is now genuinely exhausted.
+        await rejects(ledger.fund('alice', 1 * 1000), 'INSUFFICIENT_BALANCE', 'pool');
+
+        // Settling alice drops the pool and her allocation together, so the
+        // operator's figure is unchanged throughout.
+        await ledger.settle(id, 500 * 1000);
+        assert.equal(connections.alice.dedicated_balance_msat, 0);
     });
 
     test('the pool spans every configured mint, not just the active one', async () => {
@@ -523,8 +584,19 @@ describe('revoked connections', () => {
 
     test('can still be withdrawn from - that is the recovery path', async () => {
         var { ledger, connections } = revokedWorld();
+        // withdrawableFor still sees the stranded funds even though balanceFor
+        // reports zero - otherwise "withdraw all" would answer "nothing to
+        // withdraw" on exactly the records that need recovering.
+        assert.equal(sats(await ledger.withdrawableFor('gone')), 500);
+        assert.equal(await ledger.balanceFor('gone'), 0);
         await ledger.withdraw('gone', 500 * 1000);
         assert.equal(connections.gone.dedicated_balance_msat, 0, 'stranded funds stay recoverable');
+    });
+
+    test('withdrawableFor excludes funds committed to a payment in flight', async () => {
+        var { ledger } = setup({ poolSats: 10_000, connections: { alice: dedicatedConn(1000) } });
+        await ledger.reserve('alice', 400 * 1000);
+        assert.equal(sats(await ledger.withdrawableFor('alice')), 600);
     });
 
     test('revoking twice is a no-op, not a double release', async () => {
@@ -592,7 +664,13 @@ describe('reporting', () => {
         await ledger.reserve('alice', 400 * 1000);
         assert.equal(sats(await ledger.balanceFor('alice')), 600, 'in-flight payments are not spendable twice');
 
-        assert.equal(sats(await ledger.balanceFor('ops')), 10_000 - 1000 - 400);
+        // The operator sees the pool minus allocations only. Alice's in-flight
+        // payment comes out of her own allocation, which is already excluded.
+        assert.equal(sats(await ledger.balanceFor('ops')), 10_000 - 1000);
+
+        // A shared payment DOES reduce it, since nothing else withholds that.
+        await ledger.reserve('ops', 500 * 1000);
+        assert.equal(sats(await ledger.balanceFor('ops')), 10_000 - 1000 - 500);
     });
 
     test('balanceFor never goes negative when the pool is short', async () => {
@@ -615,7 +693,10 @@ describe('reporting', () => {
         var snap = await ledger.snapshot();
         assert.equal(sats(snap.pool_msat), 5000);
         assert.equal(sats(snap.allocated_msat), 1500);
-        assert.equal(sats(snap.reserved_msat), 500);
+        // reserved_msat is what is withheld from the SHARED pot - the operator's
+        // 300, not alice's 200, which her allocation already withholds.
+        assert.equal(sats(snap.reserved_msat), 300);
+        assert.equal(sats(snap.all_reserved_msat), 500, 'both payments are still in flight');
         assert.equal(snap.spendable_msat, snap.pool_msat - snap.allocated_msat - snap.reserved_msat);
         assert.equal(snap.in_flight.length, 2);
         assert.equal(snap.held_count, 0);

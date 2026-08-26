@@ -1,8 +1,14 @@
 // ── NUTbits Ledger ─────────────────────────────────────────────────────────
 //
-// The single owner of the allocation invariant:
+// The single owner of the allocation invariant. Precisely:
 //
-//     Σ dedicated_balance_msat (live)  +  Σ open reservations  ≤  pool
+//     Σ dedicated_balance_msat (live)  +  Σ SHARED reservations  ≤  pool
+//     and, per dedicated connection,  reserved_i  ≤  allocation_i
+//
+// A dedicated connection's reservation is carved OUT of its allocation, not
+// added on top - so it must not be subtracted from the shared pot as well.
+// Counting it twice would make the operator's spendable figure drop by the
+// amount of someone else's in-flight payment.
 //
 // NUTbits holds ONE pool of ecash proofs. Dedicated connections hold a
 // bookkeeping claim on part of that pool (`dedicated_balance_msat`); everyone
@@ -67,6 +73,12 @@ var assertMsat = (value, label) => {
     return value;
 };
 
+// Throw values are not guaranteed to be Errors.
+var errorText = e => {
+    if (e && typeof e.message === 'string' && e.message) return e.message;
+    try { return String(e); } catch (_) { return 'unknown error'; }
+};
+
 var mask = pubkey => (typeof pubkey === 'string' && pubkey.length > 8 ? pubkey.slice(0, 8) + '...' : String(pubkey));
 
 /**
@@ -115,11 +127,22 @@ export function createLedger({ store, config, log, getConnections, listMints }) 
         return total;
     };
 
-    // Omit `pubkey` for the total across every reservation, including shared ones.
+    // Committed by one dedicated connection, out of its own allocation.
     var reservedMsat = pubkey => {
         var total = 0;
         for (var reservation of reservations.values()) {
-            if (pubkey === undefined || reservation.pubkey === pubkey) total += reservation.grossMsat;
+            if (reservation.pubkey === pubkey) total += reservation.grossMsat;
+        }
+        return total;
+    };
+
+    // Committed against the shared pot - the operator and non-dedicated
+    // connections. Dedicated reservations are excluded on purpose: their funds
+    // are already withheld from the shared pot by the allocation they sit in.
+    var sharedReservedMsat = () => {
+        var total = 0;
+        for (var reservation of reservations.values()) {
+            if (!reservation.pubkey) total += reservation.grossMsat;
         }
         return total;
     };
@@ -221,8 +244,11 @@ export function createLedger({ store, config, log, getConnections, listMints }) 
         // that no one else has a claim on. A dedicated connection's own
         // allocation is already backed, so it is not subtracted again here;
         // a shared spender must clear every allocation.
+        // A dedicated payment is already backed by its own allocation, so only
+        // the shared commitments are subtracted. A shared payment must clear
+        // every allocation as well.
         var pool = await poolMsat();
-        var poolAvailable = pool - reservedMsat() - (dedicated ? 0 : allocatedMsat());
+        var poolAvailable = pool - sharedReservedMsat() - (dedicated ? 0 : allocatedMsat());
         if (grossMsat > poolAvailable) throw shortfall('pool', poolAvailable, grossMsat);
 
         var id = nextReservationId++;
@@ -245,13 +271,21 @@ export function createLedger({ store, config, log, getConnections, listMints }) 
      * differ from what was reserved.
      */
     var settle = (id, actualMsat) => withLedgerLock(async () => {
-        assertMsat(actualMsat, 'actualMsat');
         var reservation = reservations.get(id);
         if (!reservation) {
             log.warn('LEDGER: settle for unknown reservation ignored', { id });
             return;
         }
+        // Release the reservation FIRST, and never throw. The money has already
+        // moved; refusing to record it would strand the commitment with no way
+        // to clear it, which is strictly worse than recording an estimate.
         reservations.delete(id);
+        if (!Number.isInteger(actualMsat) || actualMsat < 0 || actualMsat > MAX_MSAT) {
+            log.error('LEDGER: settle called with an unusable amount, falling back to the reserved amount', {
+                id, actualMsat, fallback_msat: reservation.netMsat,
+            });
+            actualMsat = reservation.netMsat;
+        }
         // A shared-pot payment needs no debit: the proofs left the pool, and the
         // pool is read live. Only allocations are bookkeeping.
         if (reservation.pubkey) await debit(reservation.pubkey, actualMsat);
@@ -306,6 +340,10 @@ export function createLedger({ store, config, log, getConnections, listMints }) 
     /**
      * Run an outgoing payment under a reservation that cannot leak.
      *
+     * `pay` is called with the committed amount in msat, so it can refuse to
+     * spend more than was set aside - the reservation is sized from a
+     * percentage estimate, and a mint's own fee reserve may exceed it.
+     *
      * `pay` must resolve to `{ settled, spentMsat, value }`:
      *   settled === true   → settle(spentMsat)
      *   settled === false  → release   (the mint confirmed nothing moved)
@@ -316,17 +354,21 @@ export function createLedger({ store, config, log, getConnections, listMints }) 
      */
     var withReservation = async (pubkey, netMsat, pay) => {
         var id = await reserve(pubkey, netMsat);
+        var committedMsat = reservations.get(id).grossMsat;
         var outcome;
         try {
-            outcome = await pay();
+            outcome = await pay(committedMsat);
         } catch (e) {
-            await hold(id, e.message);
+            // Never read .message off an unknown throw: if it blew up here the
+            // reservation would be orphaned - invisible to held_count and
+            // unreachable by resolveHold, which is worse than a hold.
+            await hold(id, errorText(e));
             throw e;
         }
         outcome = outcome || {};
         if (outcome.settled === true) await settle(id, outcome.spentMsat || 0);
         else if (outcome.settled === false) await release(id);
-        else await hold(id, outcome.reason || 'payment outcome not reported');
+        else await hold(id, errorText(outcome.reason) || 'payment outcome not reported');
         return outcome.value;
     };
 
@@ -358,7 +400,7 @@ export function createLedger({ store, config, log, getConnections, listMints }) 
         if (conn.revoked) throw new LedgerError('REVOKED', 'cannot fund a revoked connection');
 
         var pool = await poolMsat();
-        var available = pool - allocatedMsat() - reservedMsat();
+        var available = pool - allocatedMsat() - sharedReservedMsat();
         if (msat > available) throw shortfall('pool', available, msat);
 
         var next = await writeBalance(pubkey, (conn.dedicated_balance_msat || 0) + msat);
@@ -436,14 +478,28 @@ export function createLedger({ store, config, log, getConnections, listMints }) 
             return Math.max(0, (conn.dedicated_balance_msat || 0) - reservedMsat(pubkey));
         }
         var pool = await poolMsat();
-        return Math.max(0, pool - allocatedMsat() - reservedMsat());
+        return Math.max(0, pool - allocatedMsat() - sharedReservedMsat());
+    });
+
+    /**
+     * What an operator may withdraw from a connection right now - its own
+     * allocation less anything committed to a payment in flight.
+     *
+     * Distinct from balanceFor, which answers "what may this connection spend"
+     * and is zero for a revoked connection. Withdrawal is the recovery path, so
+     * it must still see funds left on a revoked record by older state.
+     */
+    var withdrawableFor = pubkey => withLedgerLock(async () => {
+        var conn = connectionOf(pubkey);
+        if (!conn) return 0;
+        return Math.max(0, (conn.dedicated_balance_msat || 0) - reservedMsat(pubkey));
     });
 
     /** Consistent view of the whole ledger, for the API, CLI, TUI and GUI. */
     var snapshot = () => withLedgerLock(async () => {
         var pool = await poolMsat();
         var allocated = allocatedMsat();
-        var reserved = reservedMsat();
+        var reserved = sharedReservedMsat();
         var inFlight = [];
         for (var reservation of reservations.values()) {
             inFlight.push({
@@ -460,6 +516,7 @@ export function createLedger({ store, config, log, getConnections, listMints }) 
             allocated_msat: allocated,
             reserved_msat: reserved,
             spendable_msat: Math.max(0, pool - allocated - reserved),
+            all_reserved_msat: [...reservations.values()].reduce((sum, r) => sum + r.grossMsat, 0),
             in_flight: inFlight,
             held_count: inFlight.filter(r => r.held).length,
         };
@@ -468,6 +525,6 @@ export function createLedger({ store, config, log, getConnections, listMints }) 
     return {
         reserve, settle, release, hold, resolveHold, withReservation,
         credit, fund, withdraw, releaseAll,
-        balanceFor, snapshot,
+        balanceFor, withdrawableFor, snapshot,
     };
 }

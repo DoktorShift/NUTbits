@@ -651,16 +651,33 @@ var nutbits = {
 
     // Pay a Lightning invoice via the mint (NUT-5)
     // Wrapped in per-mint payment lock to prevent concurrent proof selection
-    payInvoice: async (invoice, app_pubkey) => {
+    // `maxMeltMsat` is the ceiling the ledger committed for the melt itself
+    // (service fee excluded, since no proofs leave the pool for it). The
+    // reservation is sized from a percentage estimate, but the mint quotes its
+    // OWN fee_reserve - and if that is larger, spending anyway would take the
+    // difference out of other connections' backing. So the quote is checked
+    // against the ceiling before any proof moves.
+    payInvoice: async (invoice, app_pubkey, maxMeltMsat) => {
         // Snapshot mint URL and wallet BEFORE entering lock - these must not change mid-payment
         var payMintUrl = mintManager.activeMintUrl;
         var payWallet = mintManager.wallets.get(payMintUrl);
-        if (!payWallet) throw new Error('no wallet for active mint');
+
+        // Nothing has been attempted, so every failure below is a definite no:
+        // `settled: false` releases the reservation. Only a failure AFTER the
+        // melt is in flight is ambiguous, and those are handled further down.
+        var notPaid = error => ({ success: false, settled: false, error });
+
+        if (!payWallet) return notPaid('no wallet for active mint');
 
         return withPaymentLock(payMintUrl, async () => {
-            var decoded = bolt11Lib.decode(invoice);
-            var amountSats = decoded.satoshis;
-            if (!amountSats) throw new Error('amountless invoices not supported');
+            var decoded, amountSats;
+            try {
+                decoded = bolt11Lib.decode(invoice);
+                amountSats = decoded.satoshis;
+            } catch (e) {
+                return notPaid(`cannot decode invoice: ${e.message}`);
+            }
+            if (!amountSats) return notPaid('amountless invoices not supported');
 
             // Get melt quote - use snapshotted wallet, no failover mid-payment
             var meltQuote;
@@ -670,21 +687,37 @@ var nutbits = {
                 if (isMintDownError(e) && mintManager.orderedMints.length > 1) {
                     await failoverToNextMint(payMintUrl);
                 }
-                throw e; // let caller retry on new mint
+                return notPaid(e.message);
             }
             var totalNeeded = meltQuote.amount + meltQuote.fee_reserve;
+
+            if (maxMeltMsat !== undefined && (totalNeeded * 1000) > maxMeltMsat) {
+                return notPaid(
+                    `payment would cost ${totalNeeded} sats including the mint's ` +
+                    `${meltQuote.fee_reserve} sat fee reserve, more than the ` +
+                    `${Math.floor(maxMeltMsat / 1000)} sats available for it ` +
+                    `(raise NUTBITS_FEE_RESERVE_PCT)`
+                );
+            }
 
             var activeProofs = await store.getProofs(payMintUrl);
             var balance = sumProofs(activeProofs);
             if (totalNeeded > balance) {
-                throw new Error(`insufficient balance: need ${totalNeeded} sats (inc. ${meltQuote.fee_reserve} fee reserve), have ${balance}`);
+                return notPaid(`insufficient balance: need ${totalNeeded} sats (inc. ${meltQuote.fee_reserve} fee reserve), have ${balance}`);
             }
 
-            // Select proofs and pay (bound to snapshotted mint)
-            var { keep, send } = await payWallet.send(totalNeeded, activeProofs);
-
-            // Atomic swap: remove all original proofs, add back keep
-            await store.swapProofs(payMintUrl, { remove: activeProofs, add: keep });
+            // Select proofs and swap them out. Still no melt, so a failure here
+            // is a definite no - and swapProofs is atomic per backend, so there
+            // is nothing half-done to restore.
+            var keep, send;
+            try {
+                var selected = await payWallet.send(totalNeeded, activeProofs);
+                keep = selected.keep;
+                send = selected.send;
+                await store.swapProofs(payMintUrl, { remove: activeProofs, add: keep });
+            } catch (e) {
+                return notPaid(e.message);
+            }
 
             // Helper: restore proofs on failure - MUST NEVER THROW (funds safety)
             var restoreProofs = async (proofsToRestore) => {
@@ -1092,8 +1125,11 @@ var nutbits = {
                     var connMaxPayment = state.max_payment_sats || 0;
                     if (connMaxPayment && (!effectiveMaxPayment || connMaxPayment < effectiveMaxPayment)) effectiveMaxPayment = connMaxPayment;
                     if (effectiveMaxPayment && invoice_amt > effectiveMaxPayment) {
+                        var quotaMsg = `exceeds per-payment limit of ${effectiveMaxPayment} sats`;
+                        state.tx_history[pmthash].err_msg = quotaMsg;
+                        await store.updateTx(evtAppPubkey, pmthash, { err_msg: quotaMsg });
                         return await sendNWCResponse(state,
-                            nwcError(command.method, 'QUOTA_EXCEEDED', `exceeds per-payment limit of ${effectiveMaxPayment} sats`),
+                            nwcError(command.method, 'QUOTA_EXCEEDED', quotaMsg),
                             event.pubkey, event.id, evtAppPubkey);
                     }
 
@@ -1101,8 +1137,11 @@ var nutbits = {
                     var connDailyLimit = state.max_daily_sats || 0;
                     if (connDailyLimit && (!effectiveDailyLimit || connDailyLimit < effectiveDailyLimit)) effectiveDailyLimit = connDailyLimit;
                     if (effectiveDailyLimit && ((await getDailySpend(evtAppPubkey)) + invoice_amt) > effectiveDailyLimit) {
+                        var dailyMsg = `exceeds daily limit of ${effectiveDailyLimit} sats`;
+                        state.tx_history[pmthash].err_msg = dailyMsg;
+                        await store.updateTx(evtAppPubkey, pmthash, { err_msg: dailyMsg });
                         return await sendNWCResponse(state,
-                            nwcError(command.method, 'QUOTA_EXCEEDED', `exceeds daily limit of ${effectiveDailyLimit} sats`),
+                            nwcError(command.method, 'QUOTA_EXCEEDED', dailyMsg),
                             event.pubkey, event.id, evtAppPubkey);
                     }
 
@@ -1121,8 +1160,10 @@ var nutbits = {
                     // committed to a payment still in flight.
                     var result;
                     try {
-                        result = await ledger.withReservation(evtAppPubkey, totalNeededWithFee * 1000, async () => {
-                            var paid = await nutbits.payInvoice(invoice, evtAppPubkey);
+                        result = await ledger.withReservation(evtAppPubkey, totalNeededWithFee * 1000, async committedMsat => {
+                            // The service fee never leaves the proof pool, so it is
+                            // not part of what the melt itself may cost.
+                            var paid = await nutbits.payInvoice(invoice, evtAppPubkey, committedMsat - serviceFeeMsat);
                             return {
                                 settled: paid.success ? true : paid.settled,
                                 spentMsat: paid.success
@@ -1724,8 +1765,8 @@ var bootWait = ms => new Promise(r => setTimeout(r, ms));
             var tx = txs[txHash];
             if (tx && tx.type === 'outgoing' && !tx.paid && !tx.err_msg) {
                 interrupted.push({
-                    connection: connPk.slice(0, 8) + '...',
-                    payment_hash: txHash.slice(0, 12) + '...',
+                    pubkey: connPk,
+                    hash: txHash,
                     sats: Math.floor((Number(tx.amount) || 0) / 1000),
                 });
             }
@@ -1734,9 +1775,24 @@ var bootWait = ms => new Promise(r => setTimeout(r, ms));
     if (interrupted.length > 0) {
         log.error('RECONCILE: outgoing payments with no recorded outcome', {
             count: interrupted.length,
-            payments: interrupted.slice(0, 20),
+            payments: interrupted.slice(0, 20).map(p => ({
+                connection: p.pubkey.slice(0, 8) + '...',
+                payment_hash: p.hash.slice(0, 12) + '...',
+                sats: p.sats,
+            })),
         });
         bootWarnings.push(`  ${c.yellow}!${c.reset}  ${c.yellow}${interrupted.length} outgoing payment${interrupted.length === 1 ? '' : 's'} with no recorded outcome - check the mint (details in logs)${c.reset}`);
+
+        // Stamp them so this reports each payment once rather than on every
+        // boot forever. `paid` is untouched: if one did settle at the mint the
+        // record stays unpaid, which is what makes it worth reconciling.
+        for (var flagged of interrupted) {
+            var record = nutbits.state.nostr_state.nwc_info[flagged.pubkey]?.tx_history?.[flagged.hash];
+            if (record) record.err_msg = 'outcome unknown - interrupted before it was recorded';
+            await store.updateTx(flagged.pubkey, flagged.hash, {
+                err_msg: 'outcome unknown - interrupted before it was recorded',
+            }).catch(() => {});
+        }
     }
 
     // ── Relays - check status after connections established ───────
