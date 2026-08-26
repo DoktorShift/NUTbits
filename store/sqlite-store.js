@@ -446,6 +446,21 @@ export class SqliteStore {
                         }
                     }
                 }
+
+                // Counters and daily spend. Dropping the counters is the
+                // dangerous one: NUT-13 derives every blinded message from the
+                // seed plus a per-keyset cursor, so a cursor reset to 0
+                // re-derives secrets that are already spent - the mint refuses
+                // them as issued, and that ecash is gone. Switching backends
+                // must not do that.
+                for (var [keysetId, nextCounter] of Object.entries(restored.counters || {})) {
+                    this.#db.prepare('INSERT OR REPLACE INTO counters (keyset_id, next_counter) VALUES (?, ?)')
+                        .run(keysetId, nextCounter);
+                }
+                for (var [spendKey, spentSats] of Object.entries(restored.dailySpend || {})) {
+                    this.#db.prepare('INSERT OR REPLACE INTO daily_spend (spend_key, sats) VALUES (?, ?)')
+                        .run(spendKey, spentSats);
+                }
             })();
 
             // Rename old .enc file as backup

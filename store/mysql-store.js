@@ -65,6 +65,26 @@ export class MysqlStore {
                 await conn.execute('INSERT INTO proofs (proof_id, mint_url, amount, proof_enc) VALUES (?, ?, ?, ?)',
                     [proofId(p), mintUrl, p.amount, encryptValue(this.#key, JSON.stringify(p))]);
             }
+
+                // Counters and daily spend. Dropping the counters is the
+                // dangerous one: NUT-13 derives every blinded message from the
+                // seed plus a per-keyset cursor, so a cursor reset to 0
+                // re-derives secrets that are already spent - the mint refuses
+                // them as issued, and that ecash is gone. Switching backends
+                // must not do that.
+            for (var [keysetId, nextCounter] of Object.entries(restored.counters || {})) {
+                await conn.execute(
+                    'INSERT INTO counters (keyset_id, next_counter) VALUES (?, ?) ON DUPLICATE KEY UPDATE next_counter = ?',
+                    [keysetId, nextCounter, nextCounter]
+                );
+            }
+            for (var [spendKey, spentSats] of Object.entries(restored.dailySpend || {})) {
+                await conn.execute(
+                    'INSERT INTO daily_spend (spend_key, sats) VALUES (?, ?) ON DUPLICATE KEY UPDATE sats = ?',
+                    [spendKey, spentSats, spentSats]
+                );
+            }
+
             await conn.commit();
         } catch (e) {
             await conn.rollback();
