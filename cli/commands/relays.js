@@ -17,7 +17,7 @@ export async function run(client, args) {
     var rows = d.relays.map(r => [
         `${c.dim}${r.url}${c.reset}`,
         r.connected ? `${c.dot.ok} connected` : `${c.dot.err} disconnected`,
-        r.subscriptions > 0 ? `${c.muted}${r.subscriptions} active${c.reset}` : `${c.dim}—${c.reset}`,
+        r.subscriptions > 0 ? `${c.muted}${r.subscriptions} active${c.reset}` : `${c.dim}-${c.reset}`,
     ]);
 
     print(heading('Nostr Relays'));

@@ -6,7 +6,7 @@ import { encryptState, decryptState } from './crypto-utils.js';
 import { isPersistableConnection } from './connection-utils.js';
 
 export class FileStore {
-    #state = { mints: {}, nostr_state: { nwc_info: {} }, activeMintUrl: null, counters: {}, dailySpend: {} };
+    #state = { mints: {}, nostr_state: { nwc_info: {} }, activeMintUrl: null, counters: {}, dailySpend: {}, reservations: {} };
     #passphrase;
     #stateFile;
     #writeLock = Promise.resolve();
@@ -29,6 +29,9 @@ export class FileStore {
             this.#state.nostr_state.nwc_info = restored.nostr_state?.nwc_info || {};
             this.#state.counters = restored.counters || {};
             this.#state.dailySpend = restored.dailySpend || {};
+            // A state file written before reservations were durable simply has
+            // no such key - an old wallet had nothing committed to restore.
+            this.#state.reservations = restored.reservations || {};
             // Migration: old flat proofs format
             var flatProofs = restored.proofs || restored.utxos || [];
             var hasMintProofs = Object.values(this.#state.mints).some(m => m.proofs?.length > 0);
@@ -68,6 +71,7 @@ export class FileStore {
             nostr_state: { nwc_info: nwcInfoClean },
             counters: this.#state.counters,
             dailySpend: this.#state.dailySpend,
+            reservations: this.#state.reservations,
         };
         var blob = encryptState(this.#passphrase, JSON.stringify(stateToSave));
         var tmpFile = this.#stateFile + '.tmp';
@@ -78,7 +82,12 @@ export class FileStore {
     // ── Proofs ────────────────────────────────────────────────────────
 
     async getProofs(mintUrl) {
-        return this.#state.mints[mintUrl]?.proofs || [];
+        // Shallow copy, not the live array. Callers hold the result across
+        // awaits (payInvoice holds it over a mint round trip, then passes it as
+        // swapProofs' `remove` set); a concurrent addProofs pushes into the very
+        // array they are holding, so newly minted proofs would be removed as if
+        // they had been spent. The SQL backends already return detached rows.
+        return (this.#state.mints[mintUrl]?.proofs || []).slice();
     }
 
     async setProofs(mintUrl, proofs) {
@@ -212,6 +221,12 @@ export class FileStore {
     }
 
     // ── Counters (NUT-13) ───────────────────────────────────────────
+    //
+    // reserveCounter is the ONLY correct way to consume counters: a
+    // getCounter + setCounter pair is a read-modify-write, and the await
+    // between the two lets a second reservation read the same cursor and
+    // derive the same blinded messages. getCounter/setCounter below are for
+    // reading and for migrations, not for advancing a live cursor.
 
     async getCounter(keysetId) {
         return this.#state.counters[keysetId] || null;
@@ -221,6 +236,31 @@ export class FileStore {
         return this.#withLock(() => {
             this.#state.counters[keysetId] = next;
             this.#flush();
+        });
+    }
+
+    // Reserve n counters and return the value the cursor had before. n is a
+    // non-negative safe integer; n === 0 must not mutate anything (that is
+    // cashu-ts peeking at the cursor).
+    async reserveCounter(keysetId, n) {
+        if (!n) return this.#state.counters[keysetId] || 0;
+        return this.#withLock(() => {
+            var start = this.#state.counters[keysetId] || 0;
+            this.#state.counters[keysetId] = start + n;
+            this.#flush();
+            return start;
+        });
+    }
+
+    // Monotonic bump. Returns the resulting cursor, which is never lower than
+    // the one it started at.
+    async advanceCounter(keysetId, minNext) {
+        return this.#withLock(() => {
+            var current = this.#state.counters[keysetId] || 0;
+            if (minNext <= current) return current;
+            this.#state.counters[keysetId] = minNext;
+            this.#flush();
+            return minNext;
         });
     }
 
@@ -240,6 +280,34 @@ export class FileStore {
                 var d = k.split(':').pop();
                 if (d < date) delete this.#state.dailySpend[k];
             }
+            this.#flush();
+        });
+    }
+
+    // ── Payment Reservations ─────────────────────────────────────────
+    // Funds committed to an outgoing payment, owned by ledger.js. Open
+    // reservations only: settle, release and resolve delete their record.
+    // Whatever is still here at boot is a payment whose outcome was never
+    // learned, and comes back HELD.
+
+    async listReservations() {
+        // Detached copies. The ledger mutates its live reservation objects
+        // (hold flips `held`), and aliasing them into the state would make an
+        // unrelated flush write a change nobody asked to persist.
+        return Object.values(this.#state.reservations).map(r => ({ ...r }));
+    }
+
+    async setReservation(id, reservation) {
+        return this.#withLock(() => {
+            this.#state.reservations[String(id)] = { ...reservation, id: Number(id) };
+            this.#flush();
+        });
+    }
+
+    async deleteReservation(id) {
+        return this.#withLock(() => {
+            if (this.#state.reservations[String(id)] === undefined) return;
+            delete this.#state.reservations[String(id)];
             this.#flush();
         });
     }

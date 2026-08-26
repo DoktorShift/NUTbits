@@ -2,12 +2,14 @@
 // Registers all routes on the router with service context bound
 
 import { sumProofs } from '@cashu/cashu-ts';
+import { createKeyedMutex } from '../../lib/mutex.js';
+import { VERSION } from '../../lib/version.js';
 import { validateLightningAddress, fetchPayRequest, requestLnurlInvoice } from 'nostr-core';
 import bolt11Lib from 'bolt11';
 import fs from 'node:fs';
 import dns from 'node:dns/promises';
 
-// ── SSRF protection — reject private/internal IPs ──────────────────────────
+// ── SSRF protection - reject private/internal IPs ──────────────────────────
 
 async function assertPublicHost(hostname) {
     var addrs;
@@ -23,7 +25,7 @@ async function assertPublicHost(hostname) {
 
 function isPrivateIp(ip) {
     var parts = ip.split('.').map(Number);
-    if (parts.length !== 4) return true; // not IPv4 — block by default
+    if (parts.length !== 4) return true; // not IPv4 - block by default
     // 10.0.0.0/8
     if (parts[0] === 10) return true;
     // 172.16.0.0/12
@@ -57,7 +59,7 @@ async function validateAndResolveLud16(lud16) {
     }
     // Resolve via LNURL-pay (LUD-16) to verify the address actually works
     var [name, domain] = normalized.split('@');
-    // SSRF check — reject private/internal IPs before making outbound request
+    // SSRF check - reject private/internal IPs before making outbound request
     await assertPublicHost(domain);
     var lnurlPayUrl = `https://${domain}/.well-known/lnurlp/${name}`;
     try {
@@ -104,6 +106,11 @@ function redactLogData(data, depth = 0) {
     return clean;
 }
 
+// Serializes operator payments per invoice. Two requests for the same invoice
+// would both attempt it - the second failing at the mint - and both write the
+// same tx record, so the loser's error overwrote the winner's preimage.
+var withApiInvoiceLock = createKeyedMutex();
+
 // Build a current NWC string from connection parts, always reflecting latest lud16 and relays
 function buildNwcString(info, relays) {
     if (!info.app_pubkey || !info.user_secret) return info.nwc_string || null;
@@ -114,79 +121,55 @@ function buildNwcString(info, relays) {
     return nwc;
 }
 
-// ── Per-connection balance lock (prevents race conditions on fund/withdraw) ──
-
-var balanceLocks = new Map();
-
-function withBalanceLock(pubkey, fn) {
-    var prev = balanceLocks.get(pubkey) || Promise.resolve();
-    var release;
-    var next = new Promise(r => { release = r; });
-    balanceLocks.set(pubkey, next);
-    return prev.then(() => fn()).finally(release);
-}
-
 // ── Deeplink connection creator (used by API server for /connect) ────────
 
-var deeplinkLock = Promise.resolve();
-
 export async function createDeeplinkConnection(ctx, { appName, permissions, maxPaymentSats, maxDailySats }) {
-    var { nutbits, store, mintManager, config } = ctx;
+    var { nutbits, mintManager, config } = ctx;
 
     var perms = (permissions || ['pay_invoice', 'make_invoice', 'get_balance', 'list_transactions', 'get_info', 'lookup_invoice'])
         .map(p => PERM_MAP[p] || p);
 
     var mintUrl = mintManager.activeMintUrl;
+    var label = `${appName} (deep link)`;
 
-    // Serialize to prevent key-diff races
-    var prev = deeplinkLock;
-    var release;
-    deeplinkLock = new Promise(r => { release = r; });
-    await prev;
+    // Deeplink connections are ALWAYS dedicated - an external app can never
+    // request shared-wallet access. Passing the profile in means that is true
+    // from the moment the connection exists; it used to be set afterwards,
+    // leaving the connection live on relays with `dedicated` still undefined.
+    //
+    // createNWCconnection returns the new pubkey, so there is no longer any
+    // need to serialize this against POST /api/v1/connections and diff the key
+    // map to work out which connection was just created - a diff that could
+    // attribute the wrong one when the two paths overlapped.
+    var created = await nutbits.createNWCconnection(mintUrl, perms, config.relays, undefined, true, {
+        label,
+        created_at: Math.floor(Date.now() / 1000),
+        max_daily_sats: Math.max(0, Number(maxDailySats) || 0),
+        max_payment_sats: Math.max(0, Number(maxPaymentSats) || 0),
+        dedicated: true,
+        dedicated_balance_msat: 0,
+    });
 
-    try {
-        var keysBefore = new Set(Object.keys(nutbits.state.nostr_state.nwc_info));
-        var nwcString = await nutbits.createNWCconnection(mintUrl, perms, config.relays, undefined, true);
-
-        var newPk = null;
-        for (var key of Object.keys(nutbits.state.nostr_state.nwc_info)) {
-            if (!keysBefore.has(key)) { newPk = key; break; }
-        }
-        if (!newPk) throw new Error('failed to create connection');
-
-        var conn = nutbits.state.nostr_state.nwc_info[newPk];
-        conn.label = `${appName} (deep link)`;
-        conn.created_at = Math.floor(Date.now() / 1000);
-        conn.max_daily_sats = Math.max(0, Number(maxDailySats) || 0);
-        conn.max_payment_sats = Math.max(0, Number(maxPaymentSats) || 0);
-        // Deeplink connections are ALWAYS dedicated — no opt-out
-        conn.dedicated = true;
-        conn.dedicated_balance_msat = 0;
-
-        await store.updateConnection(newPk, {
-            label: conn.label,
-            created_at: conn.created_at,
-            max_daily_sats: conn.max_daily_sats,
-            max_payment_sats: conn.max_payment_sats,
-            dedicated: true,
-            dedicated_balance_msat: 0,
-        });
-
-        return {
-            nwc_string: nwcString,
-            app_pubkey: newPk,
-            label: conn.label,
-            permissions: perms,
-            dedicated: true,
-            mint: mintUrl,
-        };
-    } finally {
-        release();
-    }
+    return {
+        nwc_string: created.nwc_string,
+        app_pubkey: created.app_pubkey,
+        label,
+        permissions: perms,
+        dedicated: true,
+        mint: mintUrl,
+    };
 }
 
 export function registerHandlers(router, ctx) {
-    var { nutbits, store, mintManager, config, log, createWalletForMint, detectMintCaps } = ctx;
+    var { nutbits, store, ledger, mintManager, config, log, createWalletForMint, detectMintCaps } = ctx;
+
+    // The ledger throws structured errors; every route surfaces them the same way.
+    var ledgerError = e => {
+        if (e && e.code === 'INSUFFICIENT_BALANCE') return apiError(400, e.message);
+        if (e && e.code === 'NOT_FOUND') return apiError(404, e.message);
+        if (e && (e.code === 'INVALID_AMOUNT' || e.code === 'NOT_HELD' || e.code === 'REVOKED')) return apiError(400, e.message);
+        return e;
+    };
 
     // ── GET /api/v1/status ───────────────────────────────────────────
 
@@ -203,9 +186,10 @@ export function registerHandlers(router, ctx) {
             }
         }
         var connections = Object.keys(nutbits.state.nostr_state.nwc_info);
+        var ledgerSnapshot = await ledger.snapshot();
 
         return {
-            version: config.version || '0.8.0',
+            version: config.version || VERSION,
             uptime_ms: Date.now() - ctx.startedAt,
             mint: {
                 name: mintInfo?.name || 'unknown',
@@ -214,7 +198,18 @@ export function registerHandlers(router, ctx) {
                 motd: mintInfo?.motd || null,
                 healthy: mintManager.mintHealth.get(mintManager.activeMintUrl)?.healthy ?? true,
             },
-            balance_sats: await nutbits.getBalance(),
+            // All-mints, like /api/v1/balance's total_sats and every ledger
+            // figure below it. It used to be active-mint only, which let
+            // spendable_sats read HIGHER than balance_sats on a multi-mint wallet.
+            balance_sats: Math.floor(ledgerSnapshot.pool_msat / 1000),
+            // Total is the whole pool; spendable is what the operator may
+            // actually send, with dedicated allocations and in-flight payments
+            // taken out. The CLI, TUI and GUI gate on spendable.
+            allocated_sats: Math.floor(ledgerSnapshot.allocated_msat / 1000),
+            reserved_sats: Math.ceil(ledgerSnapshot.reserved_msat / 1000),
+            spendable_sats: Math.floor(ledgerSnapshot.spendable_msat / 1000),
+            payments_in_flight: ledgerSnapshot.in_flight.length,
+            payments_held: ledgerSnapshot.held_count,
             relays: { connected: relayCount, total: relayTotal },
             connections_count: connections.filter(pk => pk !== '__api__' && !nutbits.state.nostr_state.nwc_info[pk]?.revoked).length,
             nuts: caps,
@@ -232,22 +227,95 @@ export function registerHandlers(router, ctx) {
     // ── GET /api/v1/balance ──────────────────────────────────────────
 
     router.get('/api/v1/balance', async () => {
-        var mints = [];
-        var total = 0;
-        for (var url of mintManager.orderedMints) {
-            var proofs = await store.getProofs(url);
-            var sats = sumProofs(proofs);
-            total += sats;
-            var health = mintManager.mintHealth.get(url);
-            mints.push({
-                url,
-                sats,
-                proofs: proofs.length,
-                active: url === mintManager.activeMintUrl,
+        // One pass over the proofs. The ledger already reads every mint to
+        // compute the pool, so re-reading them here decrypted every proof twice
+        // on every poll.
+        var snap = await ledger.snapshot();
+        var mints = snap.mints.map(m => {
+            var health = mintManager.mintHealth.get(m.url);
+            return {
+                url: m.url,
+                sats: m.sats,
+                proofs: m.proofs,
+                active: m.url === mintManager.activeMintUrl,
                 healthy: health?.healthy ?? true,
-            });
+            };
+        });
+
+        // total_sats and mints[] are unchanged - they are the raw pool. The
+        // three new fields are the allocation view: what is claimed by
+        // dedicated connections, what is committed to payments in flight, and
+        // what is left for the operator to spend.
+        return {
+            total_sats: Math.floor(snap.pool_msat / 1000),
+            allocated_sats: Math.floor(snap.allocated_msat / 1000),
+            reserved_sats: Math.ceil(snap.reserved_msat / 1000),
+            spendable_sats: Math.floor(snap.spendable_msat / 1000),
+            mints,
+        };
+    });
+
+    // ── GET /api/v1/ledger ───────────────────────────────────────────
+    // The allocation ledger in full, including payments still in flight.
+    // `held` payments are the ones whose outcome the mint never confirmed:
+    // their funds stay committed on purpose, and only an operator who has
+    // checked the mint can say which way they went.
+
+    router.get('/api/v1/ledger', async () => {
+        var snap = await ledger.snapshot();
+        return {
+            pool_sats: Math.floor(snap.pool_msat / 1000),
+            allocated_sats: Math.floor(snap.allocated_msat / 1000),
+            // reserved_sats is what is withheld from the SHARED pot, so that
+            // pool - allocated - reserved = spendable holds. committed_sats is
+            // every payment in flight, including those coming out of a
+            // connection's own allocation.
+            reserved_sats: Math.ceil(snap.reserved_msat / 1000),
+            committed_sats: Math.ceil(snap.all_reserved_msat / 1000),
+            spendable_sats: Math.floor(snap.spendable_msat / 1000),
+            in_flight: snap.in_flight.map(r => ({
+                id: r.id,
+                connection: r.pubkey,
+                sats: r.sats,
+                held: r.held,
+                reason: r.reason,
+                age_seconds: Math.floor(r.age_ms / 1000),
+            })),
+            held_count: snap.held_count,
+        };
+    });
+
+    // ── POST /api/v1/ledger/holds/:id/resolve ────────────────────────
+    // Settle or return a held payment once the operator has checked the mint.
+    // Without this the funds stay committed until the process restarts - and a
+    // restart drops the reservation silently, which is the wrong answer.
+
+    router.post('/api/v1/ledger/holds/:id/resolve', async ({ params, body }) => {
+        var id = Number(params.id);
+        if (!Number.isInteger(id)) throw apiError(400, 'invalid reservation id');
+        if (typeof body?.settled !== 'boolean') throw apiError(400, 'settled must be true or false');
+
+        var spentMsat;
+        if (body.settled && body.spent_sats !== undefined) {
+            var spentSats = Number(body.spent_sats);
+            if (!Number.isFinite(spentSats) || spentSats < 0) throw apiError(400, 'spent_sats must be a non-negative number');
+            if (spentSats > 2_100_000_000_000_000) throw apiError(400, 'spent_sats exceeds maximum (21M BTC)');
+            spentMsat = Math.floor(spentSats) * 1000;
         }
-        return { total_sats: total, mints };
+
+        var outcome;
+        try {
+            outcome = await ledger.resolveHold(id, body.settled, spentMsat);
+        } catch (e) {
+            throw ledgerError(e);
+        }
+
+        log.warn('API: held payment resolved by operator', { id, settled: outcome.settled });
+        return {
+            id,
+            settled: outcome.settled,
+            debited_sats: Math.floor(outcome.spentMsat / 1000),
+        };
     });
 
     // ── GET /api/v1/connections ──────────────────────────────────────
@@ -256,6 +324,11 @@ export function registerHandlers(router, ctx) {
         var all = await store.getAllConnections();
         var list = [];
         var idx = 1;
+        // Shared connections hold no allocation; their balance IS the shared
+        // pot. Reading it live avoids the stale `balance` field, which only
+        // ever tracked anything on the file backend and by aliasing at that.
+        var snap = await ledger.snapshot();
+        var sharedMsat = snap.spendable_msat;
         for (var [pk, info] of Object.entries(all)) {
             if (pk === '__api__') continue;
             if (info.revoked) continue;
@@ -265,7 +338,13 @@ export function registerHandlers(router, ctx) {
                 app_pubkey: pk,
                 label: info.label || `connection-${idx - 1}`,
                 permissions: info.permissions || [],
-                balance_msat: info.balance || 0,
+                balance_msat: info.dedicated ? (info.dedicated_balance_msat || 0) : sharedMsat,
+                // What an operator could withdraw right now - the allocation
+                // less anything committed to a payment still in flight. Without
+                // it every caller has to guess, and they all guessed globally.
+                withdrawable_msat: info.dedicated
+                    ? Math.max(0, (Number(info.dedicated_balance_msat) || 0) - (snap.reserved_by_connection[pk] || 0))
+                    : null,
                 tx_count: txCount,
                 relay: info.relay,
                 created_at: info.created_at || null,
@@ -289,6 +368,9 @@ export function registerHandlers(router, ctx) {
         var targetId = query.id || null;
         var list = [];
         var idx = 1;
+        // Same live figures as /api/v1/connections - the stored `balance` field
+        // only ever tracked anything on the file backend, and by aliasing.
+        var exportSnap = await ledger.snapshot();
         for (var [pk, info] of Object.entries(all)) {
             if (pk === '__api__') continue;
             if (info.revoked && !includeRevoked) { idx++; continue; }
@@ -300,7 +382,10 @@ export function registerHandlers(router, ctx) {
                 label: info.label || `connection-${idx}`,
                 nwc_string: buildNwcString(info, config.relays),
                 permissions: info.permissions || [],
-                balance_msat: info.balance || 0,
+                balance_msat: info.dedicated ? (info.dedicated_balance_msat || 0) : exportSnap.spendable_msat,
+                withdrawable_msat: info.dedicated
+                    ? Math.max(0, (Number(info.dedicated_balance_msat) || 0) - (exportSnap.reserved_by_connection[pk] || 0))
+                    : null,
                 tx_count: txCount,
                 relay: info.relay,
                 mint: info.mymint,
@@ -322,9 +407,7 @@ export function registerHandlers(router, ctx) {
 
     // ── POST /api/v1/connections ─────────────────────────────────────
 
-    // Mutex for connection creation to prevent key-diff races
-    var connectLock = Promise.resolve();
-
+    
     router.post('/api/v1/connections', async ({ body }) => {
         if (!body?.label) throw apiError(400, 'label is required');
         if (typeof body.label !== 'string' || body.label.length > 128) throw apiError(400, 'label must be 1-128 characters');
@@ -345,73 +428,51 @@ export function registerHandlers(router, ctx) {
             lud16 = await validateAndResolveLud16(body.lud16);
         }
 
-        // Serialize connection creation to prevent key-diff race conditions
-        var prev = connectLock;
-        var release;
-        connectLock = new Promise(r => { release = r; });
-        await prev;
+        // All connections are dedicated by default (own isolated balance).
+        // Shared balance (dedicated: false) is only for the operator's own
+        // trusted apps - never for external deeplink connections.
+        var dedicated = body.dedicated !== false;
 
-        try {
-            var keysBefore = new Set(Object.keys(nutbits.state.nostr_state.nwc_info));
-            var nwcString = await nutbits.createNWCconnection(mintUrl, perms, config.relays, undefined, true, lud16);
+        var profile = {
+            label: body.label,
+            created_at: Math.floor(Date.now() / 1000),
+            max_daily_sats: Math.max(0, Number(body.max_daily_sats) || 0),
+            max_payment_sats: Math.max(0, Number(body.max_payment_sats) || 0),
+            dedicated,
+            lud16,
+        };
+        if (dedicated) profile.dedicated_balance_msat = 0;
+        // Per-connection fee override (omitted = use global default)
+        if (body.service_fee_ppm !== undefined) profile.service_fee_ppm = Math.max(0, Math.floor(Number(body.service_fee_ppm) || 0));
+        if (body.service_fee_base !== undefined) profile.service_fee_base = Math.max(0, Math.floor(Number(body.service_fee_base) || 0));
 
-            var newPk = null;
-            for (var key of Object.keys(nutbits.state.nostr_state.nwc_info)) {
-                if (!keysBefore.has(key)) { newPk = key; break; }
-            }
-            if (!newPk) throw apiError(500, 'failed to create connection');
+        // The profile is applied before the connection is persisted or
+        // subscribed, and the new pubkey comes back from the call itself. That
+        // removes both the window in which `dedicated` was still undefined on a
+        // live connection, and the key-map diff that could pick the wrong one
+        // when this raced the deeplink path.
+        var created = await nutbits.createNWCconnection(mintUrl, perms, config.relays, undefined, true, profile);
+        var newPk = created.app_pubkey;
+        if (!newPk) throw apiError(500, 'failed to create connection');
 
-            var conn = nutbits.state.nostr_state.nwc_info[newPk];
-            conn.label = body.label;
-            conn.created_at = Math.floor(Date.now() / 1000);
-            conn.max_daily_sats = Math.max(0, Number(body.max_daily_sats) || 0);
-            conn.max_payment_sats = Math.max(0, Number(body.max_payment_sats) || 0);
-            // All connections are dedicated by default (own isolated balance).
-            // Shared balance (dedicated: false) is only for the operator's own
-            // trusted apps — never for external deeplink connections.
-            if (body.dedicated === false) {
-                conn.dedicated = false;
-            } else {
-                conn.dedicated = true;
-                conn.dedicated_balance_msat = 0;
-            }
-            // Per-connection fee override (null = use global default)
-            if (body.service_fee_ppm !== undefined) conn.service_fee_ppm = Math.max(0, Math.floor(Number(body.service_fee_ppm) || 0));
-            if (body.service_fee_base !== undefined) conn.service_fee_base = Math.max(0, Math.floor(Number(body.service_fee_base) || 0));
-            if (lud16) conn.lud16 = lud16;
-            await store.updateConnection(newPk, {
-                label: conn.label,
-                created_at: conn.created_at,
-                max_daily_sats: conn.max_daily_sats,
-                max_payment_sats: conn.max_payment_sats,
-                dedicated: conn.dedicated || false,
-                dedicated_balance_msat: conn.dedicated_balance_msat ?? null,
-                service_fee_ppm: conn.service_fee_ppm,
-                service_fee_base: conn.service_fee_base,
-                lud16: conn.lud16 || null,
-            });
-
-            // Calculate the connection's display ID (1-based index of non-revoked connections)
-            var allConns = await store.getAllConnections();
-            var connId = 1;
-            for (var [pk] of Object.entries(allConns)) {
-                if (pk === newPk) break;
-                if (!allConns[pk].revoked) connId++;
-            }
-
-            return {
-                id: connId,
-                nwc_string: nwcString,
-                app_pubkey: newPk,
-                label: conn.label,
-                permissions: perms,
-                lud16: lud16 || null,
-                dedicated: !!conn.dedicated,
-                dedicated_balance_msat: conn.dedicated ? 0 : null,
-            };
-        } finally {
-            release();
+        // Display ID: 1-based index among non-revoked connections
+        var allConns = await store.getAllConnections();
+        var connId = 1;
+        for (var [pk] of Object.entries(allConns)) {
+            if (pk === newPk) break;
+            if (!allConns[pk].revoked) connId++;
         }
+
+        return {
+            id: connId,
+            nwc_string: created.nwc_string,
+            app_pubkey: newPk,
+            label: profile.label,
+            permissions: perms,
+            lud16: lud16 || null,
+            dedicated,
+            dedicated_balance_msat: dedicated ? 0 : null,
+        };
     });
 
     // ── DELETE /api/v1/connections/:pubkey ────────────────────────────
@@ -430,23 +491,19 @@ export function registerHandlers(router, ctx) {
         }
         delete nutbits.state.nostr_state.pools[pubkey];
 
-        // Release dedicated balance back to main wallet on revoke
-        var releasedSats = 0;
-        if (conn.dedicated && conn.dedicated_balance_msat > 0) {
-            releasedSats = Math.floor(conn.dedicated_balance_msat / 1000);
-            conn.dedicated_balance_msat = 0;
-            conn.balance = 0;
-        }
-
-        // Mark as revoked (keep history)
+        // Mark revoked FIRST: that is the security action and it must take
+        // effect immediately, since handleEvent refuses revoked connections.
         conn.revoked = true;
         conn.revoked_at = Math.floor(Date.now() / 1000);
         await store.updateConnection(pubkey, {
             revoked: true,
             revoked_at: conn.revoked_at,
-            dedicated_balance_msat: conn.dedicated_balance_msat,
-            balance: conn.balance,
         });
+
+        // Then hand the allocation back. A payment already at the mint cannot be
+        // recalled, so the ledger keeps its funds committed and reports only the
+        // uncommitted remainder as released.
+        var releasedSats = Math.floor((await ledger.releaseAll(pubkey)) / 1000);
 
         return { revoked: true, pubkey, released_sats: releasedSats };
     });
@@ -504,31 +561,19 @@ export function registerHandlers(router, ctx) {
         if (amountSats <= 0) throw apiError(400, 'amount_sats must be positive');
         if (amountSats > 2_100_000_000_000_000) throw apiError(400, 'amount out of range');
 
-        return withBalanceLock(pubkey, async () => {
-            // Check main wallet has enough unallocated balance
-            var walletBalance = await nutbits.getBalance();
-            var allConns = await store.getAllConnections();
-            var totalAllocated = 0;
-            for (var [pk, info] of Object.entries(allConns)) {
-                if (info.dedicated && !info.revoked) totalAllocated += (info.dedicated_balance_msat || 0);
-            }
-            var unallocatedSats = walletBalance - Math.floor(totalAllocated / 1000);
-            if (amountSats > unallocatedSats) throw apiError(400, `insufficient unallocated balance (${Math.max(0, unallocatedSats)} sats available)`);
+        var newBalanceMsat;
+        try {
+            newBalanceMsat = await ledger.fund(pubkey, amountSats * 1000);
+        } catch (e) {
+            throw ledgerError(e);
+        }
 
-            conn.dedicated_balance_msat = (conn.dedicated_balance_msat || 0) + (amountSats * 1000);
-            conn.balance = conn.dedicated_balance_msat;
-            await store.updateConnection(pubkey, {
-                dedicated_balance_msat: conn.dedicated_balance_msat,
-                balance: conn.dedicated_balance_msat,
-            });
-
-            return {
-                pubkey,
-                funded_sats: amountSats,
-                dedicated_balance_msat: conn.dedicated_balance_msat,
-                dedicated_balance_sats: Math.floor(conn.dedicated_balance_msat / 1000),
-            };
-        });
+        return {
+            pubkey,
+            funded_sats: amountSats,
+            dedicated_balance_msat: newBalanceMsat,
+            dedicated_balance_sats: Math.floor(newBalanceMsat / 1000),
+        };
     });
 
     // ── POST /api/v1/connections/:pubkey/withdraw ───────────────────
@@ -542,31 +587,26 @@ export function registerHandlers(router, ctx) {
         if (!conn) throw apiError(404, 'connection not found');
         if (!conn.dedicated) throw apiError(400, 'only dedicated connections can be withdrawn from');
 
-        return withBalanceLock(pubkey, async () => {
-            var currentMsat = conn.dedicated_balance_msat || 0;
-            var amountSats = Math.floor(Number(body.amount_sats) || 0);
+        var amountSats = Math.floor(Number(body.amount_sats) || 0);
 
-            // 0 or omitted = withdraw all
-            if (amountSats <= 0) amountSats = Math.floor(currentMsat / 1000);
-            if (amountSats <= 0) throw apiError(400, 'nothing to withdraw');
+        // 0 or omitted = withdraw everything that is not committed to a payment
+        // still in flight. The ledger is the authority on that figure.
+        if (amountSats <= 0) amountSats = Math.floor((await ledger.withdrawableFor(pubkey)) / 1000);
+        if (amountSats <= 0) throw apiError(400, 'nothing to withdraw');
 
-            var amountMsat = amountSats * 1000;
-            if (amountMsat > currentMsat) throw apiError(400, `only ${Math.floor(currentMsat / 1000)} sats available`);
+        var newBalanceMsat;
+        try {
+            newBalanceMsat = await ledger.withdraw(pubkey, amountSats * 1000);
+        } catch (e) {
+            throw ledgerError(e);
+        }
 
-            conn.dedicated_balance_msat = currentMsat - amountMsat;
-            conn.balance = conn.dedicated_balance_msat;
-            await store.updateConnection(pubkey, {
-                dedicated_balance_msat: conn.dedicated_balance_msat,
-                balance: conn.dedicated_balance_msat,
-            });
-
-            return {
-                pubkey,
-                withdrawn_sats: amountSats,
-                dedicated_balance_msat: conn.dedicated_balance_msat,
-                dedicated_balance_sats: Math.floor(conn.dedicated_balance_msat / 1000),
-            };
-        });
+        return {
+            pubkey,
+            withdrawn_sats: amountSats,
+            dedicated_balance_msat: newBalanceMsat,
+            dedicated_balance_sats: Math.floor(newBalanceMsat / 1000),
+        };
     });
 
     // ── GET /api/v1/history ──────────────────────────────────────────
@@ -1170,19 +1210,47 @@ export function registerHandlers(router, ctx) {
         if (!config.serviceFeePpm && !config.serviceFeeBase) serviceFee = 0;
         var totalNeeded = amountSats + serviceFee;
 
-        var balance = await nutbits.getBalance();
-        if (totalNeeded > balance) {
-            throw apiError(400, `insufficient balance: ${balance} sats available, ${totalNeeded} sats needed${serviceFee ? ` (incl. ${serviceFee} service fee)` : ''}`);
-        }
-
         // Extract payment hash from invoice for tx tracking
         var pmthash = decoded.tags?.find(t => t.tagName === 'payment_hash')?.data || 'pay_' + Date.now();
         var description = decoded.tags?.find(t => t.tagName === 'description')?.data || '';
 
+        return withApiInvoiceLock(pmthash, () => payOnce());
+
+        async function payOnce() {
+        // Already settled? Return the recorded result rather than paying twice.
+        var existing = await store.getTx('__api__', pmthash);
+        if (existing?.paid) {
+            return {
+                success: true,
+                preimage: existing.preimage || null,
+                fees_paid: existing.fees_paid || 0,
+                amount_sats: amountSats,
+                service_fee_sats: serviceFee,
+                balance_sats: await nutbits.getBalance(),
+                already_paid: true,
+            };
+        }
+
+        // The operator spends from the SHARED pot - the pool minus every
+        // dedicated allocation and every payment in flight. It previously
+        // compared against the raw pool, which let a CLI or GUI payment spend
+        // the funds backing a dedicated connection's balance.
         var result;
         try {
-            result = await nutbits.payInvoice(invoiceToPay);
+            result = await ledger.withReservation('__api__', totalNeeded * 1000, async committedMsat => {
+                // The service fee never leaves the proof pool, so it is not part
+                // of what the melt itself may cost.
+                var paid = await nutbits.payInvoice(invoiceToPay, '__api__', committedMsat - (serviceFee * 1000));
+                return {
+                    settled: paid.success ? true : paid.settled,
+                    spentMsat: paid.success ? (paid.spent_msat || 0) + (serviceFee * 1000) : 0,
+                    value: paid,
+                };
+            });
         } catch (e) {
+            if (e && e.code === 'INSUFFICIENT_BALANCE') {
+                throw apiError(400, `insufficient balance: ${Math.floor(e.availableMsat / 1000)} sats available, ${totalNeeded} sats needed${serviceFee ? ` (incl. ${serviceFee} service fee)` : ''}`);
+            }
             throw apiError(502, `payment failed: ${e.message}`);
         }
 
@@ -1203,10 +1271,24 @@ export function registerHandlers(router, ctx) {
             settled_at: result.success ? Math.floor(Date.now() / 1000) : null,
             paid: !!result.success,
             preimage: result.preimage || null,
-            fees_paid: (result.fee || 0) * 1000,
+            fees_paid: result.fees_paid || 0,
             service_fee: serviceFee * 1000,
             err_msg: result.error || null,
         });
+
+        // The transaction is recorded either way, but a failure must surface as
+        // an HTTP error: no client inspects `success`, so returning 200 renders
+        // a failed payment as a successful one.
+        if (!result.success) {
+            // `settled: null` is not a failure - it is an unknown outcome, and
+            // the funds stay committed until someone checks the mint. Saying
+            // "failed" there would be a lie in the one case that matters.
+            if (result.settled === null || result.settled === undefined) {
+                throw apiError(502, `payment outcome unknown: ${result.error || 'no response from mint'}. `
+                    + `The sats stay committed until you check the mint - see GET /api/v1/ledger`);
+            }
+            throw apiError(502, `payment failed: ${result.error || 'unknown error'}`);
+        }
 
         var newBalance = await nutbits.getBalance();
         var response = {
@@ -1217,6 +1299,7 @@ export function registerHandlers(router, ctx) {
         };
         if (resolvedFromLud16) response.lud16 = body.invoice.trim().toLowerCase();
         return response;
+        }
     });
 
     // ── POST /api/v1/receive ─────────────────────────────────────────
@@ -1321,7 +1404,7 @@ export function registerHandlers(router, ctx) {
 
     // ── GET /api/v1/logs ─────────────────────────────────────────────
 
-    // Log buffer — per-level ring buffers to prevent one noisy level from evicting others
+    // Log buffer - per-level ring buffers to prevent one noisy level from evicting others
     if (!ctx._logBuffers) {
         var MAX_PER_LEVEL = 150;
         ctx._logBuffers = { error: [], warn: [], info: [], debug: [] };
@@ -1396,7 +1479,7 @@ function persistToEnv(key, value) {
 
 function csvEscape(val) {
     var s = String(val);
-    // Prevent formula injection — prefix dangerous first characters
+    // Prevent formula injection - prefix dangerous first characters
     if (s.length > 0 && '=+-@'.includes(s[0])) s = "'" + s;
     if (s.includes(',') || s.includes('"') || s.includes('\n')) {
         return '"' + s.replace(/"/g, '""') + '"';

@@ -1,6 +1,6 @@
 <script setup>
 /**
- * StepFinalize — Shows QR code, copy button, and per-app instructions.
+ * StepFinalize - Shows QR code, copy button, and per-app instructions.
  *
  * The QR is blurred by default (privacy-first, like Alby Hub).
  * Per-app finalize instructions guide the user through the paste step.

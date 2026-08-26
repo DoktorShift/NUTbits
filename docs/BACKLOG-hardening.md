@@ -6,19 +6,19 @@
 
 ---
 
-## Medium — Before Stable Release
+## Medium - Before Stable Release
 
 ### M6. Event Replay After Restart
-- **File:** `nutbits.js` — event dedup map
+- **File:** `nutbits.js` - event dedup map
 - **Issue:** The dedup set is in-memory only. After restart, old NWC events could be replayed if the relay delivers them again within the `since` window.
 - **Fix:** Persist last-seen event timestamps per connection, or reject events with `created_at` older than the boot timestamp minus a small tolerance.
-- **Complexity:** Medium — needs design decision on persistence format. Consider combining with the relay pooling refactor.
+- **Complexity:** Medium - needs design decision on persistence format. Consider combining with the relay pooling refactor.
 
 ### M7. Weak Passphrase Enforcement
-- **File:** `nutbits.js` — boot passphrase check
+- **File:** `nutbits.js` - boot passphrase check
 - **Issue:** Passphrases under 8 chars trigger a warning but are accepted. Short passphrases weaken AES-256-GCM encryption.
 - **Fix:** Enforce minimum 12 characters. Reject weak passphrases on first run. Existing users with weak passphrases: warn with a migration path (re-encrypt with a stronger passphrase).
-- **Complexity:** Low code, but policy decision — could break existing setups.
+- **Complexity:** Low code, but policy decision - could break existing setups.
 
 ### M8. No Route Guards in GUI
 - **File:** `gui/src/router.js`
@@ -40,7 +40,7 @@
 
 ---
 
-## Low — Address When Convenient
+## Low - Address When Convenient
 
 ### L1. API Token in localStorage
 - **File:** `gui/src/api/client.js`
@@ -48,12 +48,12 @@
 - **Status:** Acceptable for a local management tool. Revisit for NUTbits Cloud where multi-user auth is needed.
 
 ### L2. No Rate Limiting on NWC Event Processing
-- **File:** `nutbits.js` — NWC event handler
+- **File:** `nutbits.js` - NWC event handler
 - **Issue:** A malicious client could flood the relay with NWC requests. No per-connection rate limit on event processing.
 - **Fix:** Add a per-connection rate limiter (e.g., 10 requests/second). Drop excess events with a warning.
 
 ### L5. Sequential Connection IDs Leak Count
-- **File:** `api/handlers/index.js` — connection listing
+- **File:** `api/handlers/index.js` - connection listing
 - **Issue:** Connection IDs (1, 2, 3...) reveal how many connections exist. Minimal information value.
 - **Status:** Accepted. The numeric IDs are a CLI convenience (`nutbits fund 3`). Changing to random IDs would require refactoring all CLI commands, GUI views, and API filters. The pubkey is the real identifier.
 

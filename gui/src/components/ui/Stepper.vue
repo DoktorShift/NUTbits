@@ -1,12 +1,12 @@
 <script setup>
 /**
- * Stepper.vue — Vertical step indicator for multi-step flows.
+ * Stepper.vue - Vertical step indicator for multi-step flows.
  *
  * Props:
- *   steps    — Array of { id, label } step definitions
- *   current  — id of the currently active step
+ *   steps    - Array of { id, label } step definitions
+ *   current  - id of the currently active step
  *
- * Emits nothing — display-only. The parent controls which step is active.
+ * Emits nothing - display-only. The parent controls which step is active.
  */
 defineProps({
   steps: {

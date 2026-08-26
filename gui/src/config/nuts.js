@@ -1,7 +1,7 @@
 /**
  * Shared NUT (Cashu protocol) constants and amount presets.
  *
- * Single source of truth — used by Dashboard, Mints, Nuts, Pay, Receive.
+ * Single source of truth - used by Dashboard, Mints, Nuts, Pay, Receive.
  */
 
 export const NUT_LABELS = {

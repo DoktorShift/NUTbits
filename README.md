@@ -29,9 +29,9 @@ NUTbits has three main parts:
 
 The service usually runs in one terminal or in the background. The console and GUI connect to the same local API, so you can manage the same NUTbits instance from terminal or browser.
 
-All connections are **dedicated by default** — each gets its own isolated balance starting at 0 sats. You fund them explicitly. This means every app only has access to what you put in, never your full wallet. If you need full wallet access for your own trusted apps, you can opt into shared balance during connection setup.
+All connections are **dedicated by default** - each gets its own isolated balance starting at 0 sats. You fund them explicitly. This means every app only has access to what you put in, never your full wallet. If you need full wallet access for your own trusted apps, you can opt into shared balance during connection setup.
 
-External apps can connect via **deep link** — one tap, no copy-paste. See [Deeplink Integration](#deeplink-integration) below.
+External apps can connect via **deep link** - one tap, no copy-paste. See [Deeplink Integration](#deeplink-integration) below.
 
 ## Running Modes
 
@@ -114,6 +114,8 @@ All settings in `.env` (see `.env.example`):
 | `NUTBITS_INVOICE_CHECK_MAX_RETRIES` | `60` | Max retries for pending invoice checks |
 | `NUTBITS_INVOICE_CHECK_INTERVAL_SECS` | `20` | Seconds between pending invoice checks |
 | `NUTBITS_FETCH_TIMEOUT_MS` | `15000` | Timeout for mint API requests |
+| `NUTBITS_MINT_TIMEOUT_MS` | `60000` | Give up on a single mint call after this long. Without it, one unresponsive mint blocks every payment to it |
+| `NUTBITS_MELT_POLL_BUDGET_MS` | `30000` | How long to ask the mint what happened to a payment whose outcome is unclear, before leaving it for reconciliation |
 
 ### Management API
 
@@ -263,11 +265,11 @@ NUTbits ships with a browser-based GUI in `gui/`. It talks to the same local man
 
 ## Deeplink Integration
 
-External apps can connect to NUTbits in one tap via deep link — no QR codes, no copy-paste. The app opens a URL, a dedicated connection is created automatically, and the NWC string goes back via callback. The user stays in their app the entire time.
+External apps can connect to NUTbits in one tap via deep link - no QR codes, no copy-paste. The app opens a URL, a dedicated connection is created automatically, and the NWC string goes back via callback. The user stays in their app the entire time.
 
-Every deeplink connection is **dedicated** — own balance starting at 0 sats, funded by the user. External apps can never access the full wallet.
+Every deeplink connection is **dedicated** - own balance starting at 0 sats, funded by the user. External apps can never access the full wallet.
 
-The deeplink endpoint (`/connect`) is served by the API server directly — **no GUI needed**. It works in headless mode with a self-contained HTML5 connection page.
+The deeplink endpoint (`/connect`) is served by the API server directly - **no GUI needed**. It works in headless mode with a self-contained HTML5 connection page.
 
 ```
 https://<nutbits-host>/connect?appname=MyApp&callback=myapp://nwc-connected
@@ -280,6 +282,10 @@ Want to add your app to the NUTbits deeplink registry? See **[DEEPLINK-APPS.md](
 ## Security
 
 - Dedicated connections by default (isolated balance, external apps never touch the main wallet)
+- Allocation ledger: funds are committed before a payment and settled after, so concurrent payments cannot overspend an allocation or reach into the shared pool
+- Unknown payment outcomes resolved against the mint (NUT-05), and never guessed: if the mint will not say, the sats stay committed and are reported for reconciliation
+- Atomic NUT-13 counter reservation, so two operations can never derive the same blinded message
+- Single-instance guard: a second process on the same state backend is refused at boot
 - Encrypted state persistence (AES-256-GCM + scrypt, N=65536)
 - Event deduplication across relays (prevents double-payments)
 - Per-payment and daily spend limits (global + per-connection)
@@ -332,11 +338,11 @@ Be aware that switching mints can temporarily affect users trying to pay out, si
 |----------|-------------|
 | [HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md) | Plain-language guide; what NUTbits does and why |
 | [CONSOLE.md](docs/CONSOLE.md) | How to use the TUI, CLI, and GUI day-to-day |
-| [CLI.md](docs/CLI.md) | Full command reference — flags, scripting, connections |
-| [INSTALL.md](docs/INSTALL.md) | Local setup — bare metal, Docker, LNbits |
+| [CLI.md](docs/CLI.md) | Full command reference - flags, scripting, connections |
+| [INSTALL.md](docs/INSTALL.md) | Local setup - bare metal, Docker, LNbits |
 | [DEPLOY.md](docs/DEPLOY.md) | VPS deployment with HTTPS (Caddy / nginx) |
 | [SERVICE.md](docs/SERVICE.md) | 24/7 service setup (backend + GUI) with launchd and systemd |
-| [DATABASE.md](docs/DATABASE.md) | Storage backends — file, SQLite, MySQL |
+| [DATABASE.md](docs/DATABASE.md) | Storage backends - file, SQLite, MySQL |
 | [BACKUP.md](docs/BACKUP.md) | Backup, recovery, and encryption details |
 | [STATE.md](docs/STATE.md) | Deep dive into the encrypted state file |
 | [NWC-DEEPLINK-INTEGRATION.md](docs/NWC-DEEPLINK-INTEGRATION.md) | Deeplink protocol spec for app developers |

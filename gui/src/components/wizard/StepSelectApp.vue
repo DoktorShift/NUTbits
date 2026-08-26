@@ -1,6 +1,6 @@
 <script setup>
 /**
- * StepSelectApp — App catalog grid with category filter.
+ * StepSelectApp - App catalog grid with category filter.
  *
  * User picks a known app (pre-configured permissions) or "Custom" for manual setup.
  */

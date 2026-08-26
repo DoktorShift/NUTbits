@@ -16,7 +16,7 @@ NUTbits is a Cashu ecash to NWC (Nostr Wallet Connect) bridge. It connects to a 
 ```bash
 git clone https://github.com/DoktorShift/nutbits.git && cd nutbits
 npm install
-npm run setup            # Interactive wizard — creates .env with validation
+npm run setup            # Interactive wizard - creates .env with validation
 npm link                 # Register the 'nutbits' CLI command globally
 npm start                # Start the bridge service
 nutbits                  # Launch interactive TUI (in another terminal)
@@ -27,7 +27,15 @@ Or manually: `cp .env.example .env`, edit, then `npm start`.
 ## Project structure
 
 ```
-nutbits.js               # Core bridge: mint management, NWC protocol, payment flows (~1500 lines)
+nutbits.js               # Core bridge: mint management, NWC protocol, payment flows (~1900 lines)
+ledger.js                # THE allocation ledger - sole owner of dedicated_balance_msat
+lib/
+  mutex.js               # createMutex / createKeyedMutex - the only locking primitive
+  counter-source.js      # NUT-13 deterministic counters - atomic per-keyset reservation
+  melt-poll.js           # NUT-05 quote polling - resolves an ambiguous melt
+  instance-lock.js       # PID-file guard: one NUTbits process per state backend
+  config-validate.js     # Corrects and reports bad env values before first use
+test/                    # node:test suites - `npm test`, no dependencies, no mint needed
 bin/nutbits.js           # CLI entry point, command dispatch, argument parsing
 api/
   server.js              # HTTP/Unix socket server, request handler, auth, deeplink /connect endpoint
@@ -105,14 +113,54 @@ Agents working on this codebase need to understand these concepts:
 - Service fees are deducted from the sender's ecash on outgoing payments only.
 
 **Dedicated connections:**
-- All NWC connections are dedicated by default — own isolated balance starting at 0 sats.
+- All NWC connections are dedicated by default - own isolated balance starting at 0 sats.
 - Shared balance (full wallet access) requires explicit opt-in (`dedicated: false` in API).
-- Deeplink connections are ALWAYS dedicated — external apps cannot request shared access.
+- Deeplink connections are ALWAYS dedicated - external apps cannot request shared access.
 - `get_balance` returns the dedicated balance, not the global wallet.
 - `pay_invoice` checks both the dedicated balance and the global proof pool.
 - Non-dedicated connections see global balance minus all dedicated allocations.
 - The user funds dedicated connections via `POST /api/v1/connections/:pubkey/fund`.
 - On revoke, remaining dedicated balance returns to the main wallet automatically.
+
+**The ledger (`ledger.js`) - read this before touching any balance:**
+
+There is ONE pool of ecash proofs. A dedicated connection's balance is a
+bookkeeping claim on part of it; nothing physically separates the two, so the
+claim is worth exactly what enforces it. `ledger.js` is that enforcement and is
+the ONLY code permitted to write `dedicated_balance_msat`. It holds:
+
+    Σ dedicated_balance_msat (live)  +  Σ open reservations  ≤  pool
+
+- **Reserve before paying, settle after.** A payment commits its funds up front
+  (`ledger.withReservation`) and debits the actual spend once the mint answers.
+  Checking a balance and debiting afterwards is what let two concurrent
+  payments both pass and both go out.
+- **Three payment outcomes, not two.** `settled: true` debits, `settled: false`
+  releases, and anything else HOLDS - an unknown outcome keeps the funds
+  committed, because handing them back would let them be spent twice if the
+  melt did in fact settle.
+- **Ask the mint before holding.** A melt quote outlives the melt request
+  (NUT-05), so an ambiguous outcome is polled with `checkMeltQuoteBolt11` for
+  `NUTBITS_MELT_POLL_BUDGET_MS` before it becomes a hold - see
+  `lib/melt-poll.js`. PAID settles, UNPAID releases and restores the proofs,
+  and only a mint that will not answer leaves an operator to resolve it.
+  **Proofs go back into the store only when nothing was spent**: restoring
+  ecash the mint has already spent inflates the balance, and the failure lands
+  on some unrelated payment much later.
+- **One lock, never held across a mint call.** The ledger's mutex guards only
+  read-modify-writes. `withPaymentLock` (per mint) separately guards proof
+  selection. Lock order is always ledger → store; never take a ledger lock
+  while holding a store lock.
+- **The pool spans every configured mint**, so the figure survives a failover.
+  Whether a payment can be melted *right now* is a separate check inside
+  `payInvoice`, against the active mint.
+- **Reservations are durable.** `reserve` writes the record before the payment
+  may proceed; only `settle`, `release` and `resolveHold` remove it. Anything
+  still in the store at boot is an outcome nobody ever learned, so
+  `await ledger.restore()` brings it back HELD and an operator clears it via
+  `POST /api/v1/ledger/holds/:id/resolve`. Freeing it automatically would hand
+  back funds that may already have left. Boot reports this alongside the
+  transaction scan, as one item, because they are usually the same payment.
 
 ## API endpoints
 
@@ -127,8 +175,8 @@ Agents working on this codebase need to understand these concepts:
 | DELETE | `/api/v1/connections/:pubkey` | Revoke a connection |
 | POST | `/api/v1/connections/:pubkey/fund` | Fund a dedicated connection's balance |
 | POST | `/api/v1/connections/:pubkey/withdraw` | Withdraw from a dedicated connection |
-| GET | `/connect` | Deeplink entry — serves HTML connection page (public, no auth) |
-| POST | `/connect` | Deeplink create — returns NWC string as JSON (called by the page) |
+| GET | `/connect` | Deeplink entry - serves HTML connection page (public, no auth) |
+| POST | `/connect` | Deeplink create - returns NWC string as JSON (called by the page) |
 | POST | `/api/v1/pay` | Pay a Lightning invoice OR Lightning Address (auto-detects) |
 | POST | `/api/v1/receive` | Create a Lightning invoice (accepts mint selection) |
 | POST | `/api/v1/receive/check` | Check if invoice was paid |
@@ -145,6 +193,8 @@ Agents working on this codebase need to understand these concepts:
 | POST | `/api/v1/config/env` | Write to .env file |
 | GET | `/api/v1/fees` | Service fee revenue tracking |
 | GET | `/api/v1/logs` | Recent log entries |
+| GET | `/api/v1/ledger` | Allocation ledger: pool, allocated, reserved, spendable, payments in flight |
+| POST | `/api/v1/ledger/holds/:id/resolve` | Settle or return a payment the mint never confirmed |
 | GET | `/api/v1/backup` | Download encrypted state backup |
 | POST | `/api/v1/restore` | Restore wallet from seed |
 
@@ -171,6 +221,9 @@ NUTbits supports Lightning Addresses across all interfaces:
 - On proof restore failure, write encrypted recovery file (never log proof secrets).
 - Validate Lightning Addresses by resolving them via LNURL-pay before accepting.
 - Reject revoked connections from processing NWC events.
+- Route EVERY balance change through `ledger.js`. Reserve before paying, never after.
+- Give a connection its full profile at creation, before it is persisted or subscribed - `createNWCconnection(mint, perms, relays, pubkey, wait, profile)`. A live connection with `dedicated` unset has shared-wallet access.
+- Run `npm test` before submitting. The ledger suite encodes the fund-safety invariant.
 
 **Ask first:**
 - Changes to NWC protocol handling or supported methods.
@@ -184,6 +237,12 @@ NUTbits supports Lightning Addresses across all interfaces:
 - Commit `.env` files, state files (`.enc`, `.db`), or socket token files.
 - Store passwords or secrets in plaintext.
 - Use `let` or `const` - project convention is `var`.
+- Write `dedicated_balance_msat` anywhere except `ledger.js`.
+- Add a fifth hand-rolled promise-chain lock - use `lib/mutex.js`.
+- Debit a balance after a payment instead of reserving before it.
+- Advance a NUT-13 counter with `getCounter` + `setCounter` - that read-modify-write
+  is a race that reissues blinded messages. Use the store's `reserveCounter` /
+  `advanceCounter`, through `lib/counter-source.js`.
 
 ## Security hardening (recent)
 

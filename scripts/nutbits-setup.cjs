@@ -267,7 +267,7 @@ async function askPassphrase() {
       continue
     }
     if (pass.startsWith(' ') || pass.endsWith(' ')) {
-      warn('Passphrase has leading/trailing spaces — this is usually a mistake.')
+      warn('Passphrase has leading/trailing spaces - this is usually a mistake.')
       const keep = await confirm('Keep spaces?', false)
       if (!keep) continue
     }
@@ -484,7 +484,7 @@ async function main() {
     if (hasPassphrase && hasMint) {
       info('It looks complete (has mint URL and passphrase).')
     } else {
-      warn('It looks incomplete — missing required values.')
+      warn('It looks incomplete - missing required values.')
     }
 
     const action = await choose('What do you want to do?', [
@@ -710,7 +710,7 @@ async function main() {
 
   // ── Next steps ─────────────────────────────────────────────
 
-  heading('Done — next steps')
+  heading('Done - next steps')
   console.log()
 
   if (isVps) {

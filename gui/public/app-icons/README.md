@@ -23,7 +23,7 @@ Examples:
 |----------|-------------|
 | Format | PNG (transparent background preferred) |
 | Size | 256x256 px (minimum 128x128) |
-| Shape | Square. The UI renders it in a circle — keep content centered with some padding. |
+| Shape | Square. The UI renders it in a circle - keep content centered with some padding. |
 | File size | Under 50 KB |
 
 ## Adding Your Icon

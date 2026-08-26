@@ -61,7 +61,7 @@ NUTBITS_GUI_HOST=127.0.0.1
 NUTBITS_GUI_PORT=8080
 ```
 
-**Sanity check** — before moving on, verify `.env` is valid:
+**Sanity check** - before moving on, verify `.env` is valid:
 
 ```bash
 npm start
@@ -83,8 +83,8 @@ loginctl enable-linger "$USER"
 ```
 
 This builds the GUI, creates two user services, and starts them:
-- `nutbits-backend.service` — the NWC backend
-- `nutbits-gui.service` — the web GUI
+- `nutbits-backend.service` - the NWC backend
+- `nutbits-gui.service` - the web GUI
 
 ## 5. Install Caddy
 
@@ -99,7 +99,7 @@ sudo apt update && sudo apt install -y caddy
 
 ## 6. Configure Caddy
 
-Edit `/etc/caddy/Caddyfile` — replace `nutbits.example.com` with your domain:
+Edit `/etc/caddy/Caddyfile` - replace `nutbits.example.com` with your domain:
 
 ```caddy
 nutbits.example.com {
@@ -217,7 +217,7 @@ See **[SERVICE.md](SERVICE.md#remove-1)** for details.
 
 ## Related
 
-- [SERVICE.md](SERVICE.md) — full service management reference (start/stop, auto-start, removal)
-- [INSTALL.md](INSTALL.md) — local setup (bare metal, Docker)
-- [DATABASE.md](DATABASE.md) — storage backends (file, SQLite, MySQL)
-- [BACKUP.md](BACKUP.md) — backup and recovery procedures
+- [SERVICE.md](SERVICE.md) - full service management reference (start/stop, auto-start, removal)
+- [INSTALL.md](INSTALL.md) - local setup (bare metal, Docker)
+- [DATABASE.md](DATABASE.md) - storage backends (file, SQLite, MySQL)
+- [BACKUP.md](BACKUP.md) - backup and recovery procedures

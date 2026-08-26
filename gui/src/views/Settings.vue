@@ -52,7 +52,7 @@ const settingsByTab = {
       envKey: 'NUTBITS_SEED',
       label: 'Seed',
       hint: 'Auto-saved to .env on first run. Back up your .env or copy this to a safe place.',
-      help: 'Your wallet seed enables proof recovery if the database is lost. NUTbits generates it automatically on first boot and writes it to your .env file — no manual step needed. Copy it to a password manager as a backup. Without this seed, funds cannot be recovered.',
+      help: 'Your wallet seed enables proof recovery if the database is lost. NUTbits generates it automatically on first boot and writes it to your .env file - no manual step needed. Copy it to a password manager as a backup. Without this seed, funds cannot be recovered.',
       type: 'text',
       sensitive: true,
     },

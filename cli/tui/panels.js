@@ -1,7 +1,7 @@
 // NUTbits TUI - Right-side panel renderers
 // Each function returns an array of lines for the content panel
 
-import { c } from '../colors.js';
+import { c, stripAnsi } from '../colors.js';
 import { col } from './layout.js';
 import { sparkline, hbar, gauge, miniBar, brailleSparkline } from './charts.js';
 
@@ -21,7 +21,7 @@ var fmtUptime = ms => {
 };
 
 var fmtTime = ts => {
-    if (!ts) return `${c.dim}—${c.reset}`;
+    if (!ts) return `${c.dim}-${c.reset}`;
     var diff = Math.floor((Date.now() - ts) / 1000);
     if (diff < 0) return 'just now';
     if (diff < 60) return `${diff}s ago`;
@@ -167,8 +167,25 @@ export async function balancePanel(client) {
         lines.push(`  ${col(`${c.dim}${url}${c.reset}`, 34)}${col(String(m.proofs), 8)}${col(fmtSats(m.sats), 16)}${status}`);
     }
 
+    // The total is the whole pool. Dedicated connections claim part of it and
+    // payments in flight hold another part - only the remainder is spendable.
+    // Stay silent when both are zero so a plain wallet looks unchanged.
+    var allocated = d.allocated_sats || 0;
+    var reserved = d.reserved_sats || 0;
+    var spendable = d.spendable_sats ?? Math.max(0, (d.total_sats || 0) - allocated - reserved);
+
     lines.push(`  ${c.dim}${'─'.repeat(70)}${c.reset}`);
-    lines.push(`  ${'Total'.padEnd(46)}${fmtSats(d.total_sats)}`);
+    if (allocated > 0 || reserved > 0) {
+        // Right-aligned so the four figures read as a column. col() pads on the
+        // visible width, so the ANSI colour codes in fmtSats do not skew it.
+        var amount = value => ' '.repeat(Math.max(0, 14 - stripAnsi(value).length)) + value;
+        lines.push(`  ${'Total'.padEnd(46)}${amount(fmtSats(d.total_sats))}`);
+        if (allocated > 0) lines.push(`  ${c.muted}${'Allocated to connections'.padEnd(46)}${c.reset}${amount(fmtSats(allocated))}`);
+        if (reserved > 0) lines.push(`  ${c.muted}${'Reserved for payments in flight'.padEnd(46)}${c.reset}${amount(fmtSats(reserved))}`);
+        lines.push(`  ${'Spendable'.padEnd(46)}${amount(fmtSats(spendable))}`);
+    } else {
+        lines.push(`  ${'Total'.padEnd(46)}${fmtSats(d.total_sats)}`);
+    }
 
     // Balance trend sparkline
     var ds = getDs(client);
@@ -221,7 +238,7 @@ export async function connectionsPanel(client) {
             .filter((v, i, a) => a.indexOf(v) === i)
             .filter(Boolean);
 
-        var label = conn.label || '—';
+        var label = conn.label || '-';
         var tag = conn.dedicated ? ` ${c.dim}[dedicated]${c.reset}` : '';
         lines.push(`  ${c.purple}${c.bold}#${conn.id}${c.reset}  ${c.white}${c.bold}${label}${c.reset}${tag}`);
         lines.push(`     ${perms.join(`${c.dim} | ${c.reset}`)}`);
@@ -262,7 +279,7 @@ export async function historyPanel(client) {
     var mintTxs = d.transactions.filter(tx => tx.connection_label === 'API');
 
     var renderTxRow = (tx) => {
-        var time = tx.created_at ? fmtTime(tx.created_at * 1000) : '—';
+        var time = tx.created_at ? fmtTime(tx.created_at * 1000) : '-';
         var arrow = tx.type === 'incoming' ? `${c.green}← in${c.reset}` : `${c.red}→ out${c.reset}`;
         var amt = fmtSats(Math.floor((tx.amount || 0) / 1000));
         var status = tx.settled_at ? `${c.green}settled${c.reset}`
@@ -281,7 +298,7 @@ export async function historyPanel(client) {
         lines.push(`  ${c.muted}${'Time'.padEnd(12)}${'Type'.padEnd(8)}${'Amount'.padEnd(16)}${'Status'.padEnd(10)}${'Via'}${c.reset}`);
         for (var tx of nwcTxs.slice(0, 10)) {
             var row = renderTxRow(tx);
-            var via = `  ${c.blue}${(tx.connection_label || '—').slice(0, 12)}${c.reset}`;
+            var via = `  ${c.blue}${(tx.connection_label || '-').slice(0, 12)}${c.reset}`;
             lines.push(`${row}${via}`);
         }
         if (nwcTxs.length > 10) {
@@ -671,7 +688,14 @@ export async function payPanel(client) {
 
     try {
         var bal = await client.get('/api/v1/balance');
-        lines.push(`  ${c.muted}Available balance:${c.reset} ${fmtSats(bal.total_sats)}`);
+        // total_sats is the whole pool; only spendable_sats may actually be
+        // sent. An older server reports just the total - fall back to it.
+        var allocated = bal.allocated_sats || 0;
+        var reserved = bal.reserved_sats || 0;
+        var spendable = bal.spendable_sats ?? bal.total_sats ?? 0;
+        lines.push(`  ${c.muted}You can send:${c.reset} ${fmtSats(spendable)}`);
+        if (allocated > 0) lines.push(`  ${c.dim}of ${Number(bal.total_sats || 0).toLocaleString()} in pool, ${allocated.toLocaleString()} allocated${c.reset}`);
+        if (reserved > 0) lines.push(`  ${c.dim}${reserved.toLocaleString()} sats committed to payments in flight${c.reset}`);
         lines.push('');
     } catch (e) { /* skip */ }
 
@@ -812,7 +836,7 @@ export async function fundPanel(client) {
     lines.push(title('Fund Connection', null, c.green));
     lines.push('');
     lines.push(`  Add sats from your main wallet to a dedicated connection.`);
-    lines.push(`  Only ${c.white}dedicated${c.reset} connections can be funded — they hold`);
+    lines.push(`  Only ${c.white}dedicated${c.reset} connections can be funded - they hold`);
     lines.push(`  their own isolated balance, separate from the main wallet.`);
     lines.push('');
 
@@ -834,7 +858,7 @@ export async function fundPanel(client) {
             lines.push(`  ${c.dim}No dedicated connections found.${c.reset}`);
             if (shared.length > 0) {
                 lines.push('');
-                lines.push(`  ${c.muted}You have ${c.white}${shared.length} shared${c.reset}${c.muted} connection(s) — these use the${c.reset}`);
+                lines.push(`  ${c.muted}You have ${c.white}${shared.length} shared${c.reset}${c.muted} connection(s) - these use the${c.reset}`);
                 lines.push(`  ${c.muted}main wallet balance directly and don't need funding.${c.reset}`);
             }
             lines.push('');
@@ -867,8 +891,18 @@ export async function withdrawPanel(client) {
             lines.push(`  ${c.muted}Connections with balance:${c.reset}`);
             lines.push('');
             for (var conn of withBalance) {
+                // The allocation is not necessarily withdrawable: sats committed
+                // to a payment in flight are refused by the server. Show what can
+                // actually leave, and name the difference rather than hiding it.
                 var bal = Math.floor((conn.dedicated_balance_msat || 0) / 1000);
-                lines.push(`    ${c.purple}#${conn.id}${c.reset}  ${c.white}${conn.label}${c.reset}  ${c.yellow}${bal.toLocaleString()} sats${c.reset}`);
+                var freeMsat = conn.withdrawable_msat === undefined || conn.withdrawable_msat === null
+                    ? (conn.dedicated_balance_msat || 0)
+                    : conn.withdrawable_msat;
+                var free = Math.floor(freeMsat / 1000);
+                var locked = Math.max(0, bal - free);
+                var row = `    ${c.purple}#${conn.id}${c.reset}  ${c.white}${conn.label}${c.reset}  ${c.yellow}${free.toLocaleString()} sats${c.reset}`;
+                if (locked > 0) row += `  ${c.dim}(${locked.toLocaleString()} locked)${c.reset}`;
+                lines.push(row);
             }
             lines.push('');
             lines.push(`  ${c.green}${c.bold}Press Enter to withdraw${c.reset}`);
@@ -879,7 +913,7 @@ export async function withdrawPanel(client) {
             lines.push(`  ${c.dim}No dedicated connections found.${c.reset}`);
             if (shared.length > 0) {
                 lines.push('');
-                lines.push(`  ${c.muted}You have ${c.white}${shared.length} shared${c.reset}${c.muted} connection(s) — these use the${c.reset}`);
+                lines.push(`  ${c.muted}You have ${c.white}${shared.length} shared${c.reset}${c.muted} connection(s) - these use the${c.reset}`);
                 lines.push(`  ${c.muted}main wallet balance directly and don't need withdrawing.${c.reset}`);
             }
             lines.push('');

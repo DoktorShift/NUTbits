@@ -46,16 +46,30 @@ export async function run(client, args) {
     // Get amount (interactive or from args)
     if (!amount || amount <= 0) {
         var dedBal = Math.floor((conn.dedicated_balance_msat || 0) / 1000);
+
+        // Funding carves sats out of the shared pool, so the ceiling is what is
+        // still free - not the pool total. Check it here so the user gets an
+        // answer while typing instead of a rejection from the server. An older
+        // server that reports no spendable figure leaves this null and the
+        // amount is validated as before.
+        var spendable = null;
+        try {
+            var bal = await client.get('/api/v1/balance');
+            spendable = bal.spendable_sats ?? bal.total_sats ?? null;
+        } catch (e) { /* skip */ }
+
         print('');
         print(kv('  Connection', `${c.white}${c.bold}${conn.label}${c.reset}`));
         print(kv('  Current balance', `${c.yellow}${dedBal.toLocaleString()}${c.reset} sats`));
+        if (spendable !== null) print(kv('  Free pool', `${c.yellow}${spendable.toLocaleString()}${c.reset} sats`));
         print('');
 
         var amountStr = await input({
             message: 'Amount to fund (sats):',
-            placeholder: 'e.g. 5000',
+            placeholder: spendable !== null ? `max ${spendable.toLocaleString()}` : 'e.g. 5000',
             validate: v => {
                 if (!v || isNaN(Number(v)) || Number(v) <= 0) return 'Enter a positive number';
+                if (spendable !== null && Number(v) > spendable) return `Only ${spendable.toLocaleString()} sats free in the pool`;
                 return null;
             },
         });

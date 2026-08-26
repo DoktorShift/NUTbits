@@ -41,7 +41,7 @@ https://nutbits.example.com/connect?appname=YourApp&appicon=https://...&callback
 
 Three parameters. The app's name, an icon for the approval screen, and a callback URI where NUTbits should send the NWC pairing code when the user approves.
 
-NUTbits catches the request, shows a full-screen approval view — the user sees who's asking, what permissions they're granting, and can optionally set spending limits. All the information they need to make an informed decision, presented cleanly.
+NUTbits catches the request, shows a full-screen approval view - the user sees who's asking, what permissions they're granting, and can optionally set spending limits. All the information they need to make an informed decision, presented cleanly.
 
 When they approve, NUTbits creates the connection using the same infrastructure it always uses. Same keypair generation, same relay subscriptions, same API. Then it opens the callback URI with the NWC string as a parameter. Your app picks it up, and the connection is live.
 
@@ -51,10 +51,10 @@ No new backend. No new protocol. Just a URL that triggers an approval flow and r
 
 The approval screen is purpose-built for this moment. It shows:
 
-- **Who's asking** — app name and icon from the deep link, so the user knows exactly what they're approving
-- **What they're granting** — all six NWC capabilities listed individually with descriptions, each one toggleable
-- **Optional limits** — max per-payment and daily spending caps, collapsed by default for power users
-- **Which mint** — if multiple mints are configured, the user can choose
+- **Who's asking** - app name and icon from the deep link, so the user knows exactly what they're approving
+- **What they're granting** - all six NWC capabilities listed individually with descriptions, each one toggleable
+- **Optional limits** - max per-payment and daily spending caps, collapsed by default for power users
+- **Which mint** - if multiple mints are configured, the user can choose
 
 After approval, a metadata card confirms what was created: the connection label, pubkey, permission count, mint, and any limits set. Then the redirect happens.
 
@@ -94,12 +94,12 @@ This isn't a simplified or limited connection. What comes back through the deep 
 
 The user gets to choose which permissions to grand. All six NWC capabilities are available:
 
-- **Pay Invoice** — send payments
-- **Make Invoice** — create invoices to receive
-- **Get Balance** — check the wallet balance
-- **List Transactions** — view payment history
-- **Get Info** — read wallet metadata
-- **Lookup Invoice** — check invoice status
+- **Pay Invoice** - send payments
+- **Make Invoice** - create invoices to receive
+- **Get Balance** - check the wallet balance
+- **List Transactions** - view payment history
+- **Get Info** - read wallet metadata
+- **Lookup Invoice** - check invoice status
 
 They can toggle any of these off before approving. They can set spending limits. The connection is bound to a specific mint. It can be revoked later from the connections page like any other connection.
 

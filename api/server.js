@@ -129,7 +129,7 @@ export async function startApiServer(ctx) {
         if (urlPath.startsWith('/app-icons/') && req.method === 'GET') {
             var iconsBase = path.resolve(process.cwd(), 'gui', 'public', 'app-icons');
             var iconFile = path.resolve(iconsBase, path.basename(urlPath));
-            // Block path traversal — resolved path must stay inside the icons directory
+            // Block path traversal - resolved path must stay inside the icons directory
             if (!iconFile.startsWith(iconsBase + path.sep) && iconFile !== iconsBase) {
                 res.writeHead(403);
                 res.end('');
@@ -152,7 +152,7 @@ export async function startApiServer(ctx) {
         }
 
         // ── Deeplink: /connect ──────────────────────────────────────
-        // Public endpoints — no auth required.
+        // Public endpoints - no auth required.
         //   GET  /connect → serves HTML page instantly (connecting animation)
         //   POST /connect → creates the dedicated connection (called by the page via fetch)
         if (urlPath === '/connect') {
@@ -182,11 +182,11 @@ export async function startApiServer(ctx) {
             var isKnownApp = !!dlMatch;
             if (dlMatch && !appIcon) appIcon = `/app-icons/${dlMatch.id}.png`;
 
-            // Validate callback URI — block open redirects
+            // Validate callback URI - block open redirects
             var cbCheck = validateCallback(callbackUri, dlMatch);
             if (!cbCheck.valid) {
                 ctx.log?.warn?.('Deeplink: callback rejected', { callback: callbackUri, reason: cbCheck.reason });
-                callbackUri = ''; // strip invalid callback — show NWC string on screen instead
+                callbackUri = ''; // strip invalid callback - show NWC string on screen instead
             }
 
             // GET: serve the page instantly (no waiting)
@@ -208,7 +208,7 @@ export async function startApiServer(ctx) {
             if (req.method === 'POST') {
                 res.setHeader('Content-Type', 'application/json');
 
-                // Rate limit — prevent connection creation DoS
+                // Rate limit - prevent connection creation DoS
                 var clientIp = getClientIp(req);
                 if (!checkConnectRate(clientIp)) {
                     ctx.log?.warn?.('Deeplink: rate limited', { ip: clientIp, app: appName });
@@ -217,7 +217,7 @@ export async function startApiServer(ctx) {
                     return;
                 }
 
-                // Unknown apps get minimal permissions — known apps get their curated set
+                // Unknown apps get minimal permissions - known apps get their curated set
                 var defaultPerms = isKnownApp ? dlMatch.permissions : ['get_balance', 'get_info'];
 
                 try {
@@ -259,7 +259,7 @@ export async function startApiServer(ctx) {
         // Parse body for POST/PATCH.
         // Enforce Content-Type: application/json to prevent CSRF via text/plain
         // (HTML forms can only submit GET/POST, so DELETE is not at risk).
-        // DELETE handlers use only URL params — no body needed.
+        // DELETE handlers use only URL params - no body needed.
         var body = null;
         if (req.method === 'POST' || req.method === 'PATCH') {
             var ct = req.headers['content-type'] || '';

@@ -2,7 +2,7 @@
 
 # Contributing to NUTbits
 
-Welcome! NUTbits is open source and contributions are appreciated — code, docs, design, testing, ideas, and spreading the word.
+Welcome! NUTbits is open source and contributions are appreciated - code, docs, design, testing, ideas, and spreading the word.
 
 **[Ways to Help](#ways-to-help) · [Submit Code](#submit-code) · [Code Style](#code-style) · [Before You Submit](#before-you-submit) · [Open Backlog](#open-backlog) · [Questions](#questions)**
 
@@ -12,10 +12,10 @@ Welcome! NUTbits is open source and contributions are appreciated — code, docs
 
 NUTbits wouldn't exist without:
 
-- **[Calle](https://github.com/callebtc)** and the **[Cashu](https://cashu.space)** team — the ecash protocol and [cashu-ts](https://github.com/cashubtc/cashu-ts)
-- **[supertestnet](https://github.com/supertestnet)** — [bankify](https://github.com/supertestnet/bankify), the original inspiration
-- **[LNbits](https://github.com/lnbits/lnbits)** team — the Lightning accounts system NUTbits was built to power
-- **[nostr-core](https://www.npmjs.com/package/nostr-core)** by [Pratik227](https://github.com/Pratik227) — the Nostr + LNURL library
+- **[Calle](https://github.com/callebtc)** and the **[Cashu](https://cashu.space)** team - the ecash protocol and [cashu-ts](https://github.com/cashubtc/cashu-ts)
+- **[supertestnet](https://github.com/supertestnet)** - [bankify](https://github.com/supertestnet/bankify), the original inspiration
+- **[LNbits](https://github.com/lnbits/lnbits)** team - the Lightning accounts system NUTbits was built to power
+- **[nostr-core](https://www.npmjs.com/package/nostr-core)** by [Pratik227](https://github.com/Pratik227) - the Nostr + LNURL library
 
 If you contribute here, you're building on all of their work.
 
@@ -68,11 +68,11 @@ If your app supports NWC, add it to NUTbits so users can connect in one tap. See
 
 ### Code Style
 
-- Plain JavaScript — ES modules (`import`/`export`), no TypeScript, no build step
-- `var` for declarations (project convention — not a bug)
+- Plain JavaScript - ES modules (`import`/`export`), no TypeScript, no build step
+- `var` for declarations (project convention - not a bug)
 - Semicolons at line ends
 - Comments use `// ── Section Name ──` dividers for major blocks
-- Minimal dependencies — stdlib over npm packages
+- Minimal dependencies - stdlib over npm packages
 - Follow existing patterns in the file you're editing
 
 ### Before You Submit
@@ -96,10 +96,11 @@ NUTbits has three interfaces that share the same API. **A change in one place ca
 
 **Checklist:**
 
-- [ ] `npm start` — service boots without errors
-- [ ] **CLI:** `nutbits status` / `nutbits connections` — commands work
-- [ ] **TUI:** `nutbits` — dashboard loads, panels render, menu navigates
-- [ ] **GUI:** open `http://127.0.0.1:8080` — pages load, data displays
+- [ ] `npm test` - the test suite passes (no mint or relay needed)
+- [ ] `npm start` - service boots without errors
+- [ ] **CLI:** `nutbits status` / `nutbits connections` - commands work
+- [ ] **TUI:** `nutbits` - dashboard loads, panels render, menu navigates
+- [ ] **GUI:** open `http://127.0.0.1:8080` - pages load, data displays
 - [ ] If you changed connections: create, fund, withdraw, revoke all work
 - [ ] If you changed payments: pay and receive work end-to-end
 - [ ] If you changed deeplinks: `GET /connect?appname=Test` serves the page
@@ -107,7 +108,7 @@ NUTbits has three interfaces that share the same API. **A change in one place ca
 **What to watch for:**
 - API response shape changes break the GUI and TUI (they parse the JSON)
 - New fields need to be added to CLI tables, TUI panels, AND GUI views
-- Dedicated vs shared balance logic must be consistent across all paths
+- Dedicated vs shared balance logic must be consistent across all paths - and every balance change goes through `ledger.js`, never inline (see docs/AGENTS.md)
 
 
 ## Open Backlog
@@ -115,25 +116,25 @@ NUTbits has three interfaces that share the same API. **A change in one place ca
 Things we'd love help with, from quick wins to big projects:
 
 ### Quick Wins
-- **Better error messages** — anywhere you got confused, make it clearer
-- **App icons** — drop PNGs in `gui/public/app-icons/` for apps in the catalog
-- **Docs polish** — fix typos, add examples, improve explanations
+- **Better error messages** - anywhere you got confused, make it clearer
+- **App icons** - drop PNGs in `gui/public/app-icons/` for apps in the catalog
+- **Docs polish** - fix typos, add examples, improve explanations
 
 ### Features
-- **NUT-15** — multi-path payments (split across mints)
-- **NUT-25 / BOLT12** — support for BOLT12 offers
-- **Tests** — unit tests for store backends, integration tests for payment flows
-- **Relay pooling** — shared WebSocket pool instead of per-connection (see `docs/BACKLOG-relay-pooling.md`)
+- **NUT-15** - multi-path payments (split across mints)
+- **NUT-25 / BOLT12** - support for BOLT12 offers
+- **Tests** - unit tests for store backends, integration tests for payment flows (`test/` and `npm test` exist now; the ledger is covered, the stores are not)
+- **Relay pooling** - shared WebSocket pool instead of per-connection (see `docs/BACKLOG-relay-pooling.md`)
 
 ### Design & UX
-- **Mobile-responsive GUI** — make it work well on phones
-- **Onboarding flow** — first-run wizard for new users
-- **Connection health indicators** — show if a connection's relay is alive
+- **Mobile-responsive GUI** - make it work well on phones
+- **Onboarding flow** - first-run wizard for new users
+- **Connection health indicators** - show if a connection's relay is alive
 
 ### Infrastructure
-- **Health check endpoint** — for monitoring and load balancers
-- **Metrics** — connection count, payment volume, latency
-- **Webhook notifications** — push events to external services
+- **Health check endpoint** - for monitoring and load balancers
+- **Metrics** - connection count, payment volume, latency
+- **Webhook notifications** - push events to external services
 
 ---
 

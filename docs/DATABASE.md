@@ -10,8 +10,9 @@ NUTbits supports three storage backends. Choose based on your use case.
 
 | | `file` | `sqlite` | `mysql` |
 |---|---|---|---|
-| **Best for** | Personal use, simple setups | LNbits, concurrent payments | Multi-server production |
+| **Best for** | Personal use, simple setups | LNbits, concurrent payments | A shared/remote database |
 | **Concurrent safety** | Write mutex (serialized) | Full ACID transactions | Full ACID transactions |
+| **Multiple instances** | Not supported | Not supported | Not supported (see below) |
 | **Dependencies** | None | `better-sqlite3` | `mysql2` |
 | **Setup** | Zero config | Zero config | Requires MySQL server |
 | **Portable** | Single `.enc` file | Single `.db` file | Remote database |
@@ -60,13 +61,40 @@ connections   - one row per NWC connection (app_pubkey, data_enc, balance)
 transactions  - one row per payment (payment_hash, app_pubkey, data_enc)
               includes: fees_paid (routing), service_fee (operator), settled_at
 daily_spend   - per-connection daily spend tracking (spend_key, sats)
+reservations  - funds committed to a payment in flight (id, app_pubkey, gross_msat,
+              net_msat, created_at, held, reason) - owned by ledger.js, removed on
+              settle/release/resolve, restored as holds at boot. Not encrypted:
+              no secrets, same as balance and daily_spend.
 mints         - configured mints (url, last_healthy)
-config        - key-value settings (active_mint_url, encryption_salt)
+config        - key-value settings (active_mint_url, encryption_salt, schema_version)
 ```
+
+Existing databases upgrade themselves on first start. `CREATE TABLE IF NOT
+EXISTS` runs on every open, so new tables simply appear; the `schema_version`
+row in `config` then moves forward in its own transaction. Nothing is rewritten
+and nothing is lost.
 
 ## MySQL Backend
 
-For multi-server deployments with a shared database.
+For a shared or remote database - typically because you already run MySQL, or
+want the wallet state to live somewhere other than the NUTbits host.
+
+> **One instance at a time, on any backend.**
+>
+> MySQL gives you a *remote* database, not a *clustered* NUTbits. Two NUTbits
+> processes against one database will spend the same ecash twice: proof
+> selection and the allocation ledger are both serialized by in-process locks,
+> so neither instance can see the other's in-flight work. Both read the same
+> proofs, both melt them, and one payment fails while its proofs are restored
+> as though unspent.
+>
+> Since v0.8.1 a second instance on the same host is refused at boot via a PID
+> lock beside the state file. That guard cannot see another *machine*, so
+> pointing two hosts at one MySQL database is still your responsibility to
+> avoid. Payment reservations are now persisted, which was one prerequisite,
+> but the remaining one is not met: the locks in `lib/mutex.js` serialize one
+> event loop, not a cluster, so two processes still cannot see each other's
+> in-flight work. Making it safe needs a lock held in the database itself.
 
 ```bash
 # Install driver
@@ -133,13 +161,15 @@ The `NUTBITS_STATE_PASSPHRASE` is the only secret. Without it, the data is unrea
 ```
 Personal use, single user          → file
 LNbits funding source              → sqlite
-Multiple NUTbits instances         → mysql
+State must live off-host           → mysql
+
+Multiple NUTbits instances         → not supported on any backend
 ```
 
 ---
 
 ## Related
 
-- [STATE.md](STATE.md) — encrypted state file format and manual decryption
-- [BACKUP.md](BACKUP.md) — backup, recovery, and seed recovery
-- [INSTALL.md](INSTALL.md) — getting NUTbits up and running
+- [STATE.md](STATE.md) - encrypted state file format and manual decryption
+- [BACKUP.md](BACKUP.md) - backup, recovery, and seed recovery
+- [INSTALL.md](INSTALL.md) - getting NUTbits up and running

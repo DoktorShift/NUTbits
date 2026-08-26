@@ -2,8 +2,8 @@
 
 NUTbits uses these fonts (loaded locally, no CDN):
 
-- **Plus Jakarta Sans** (400, 500, 600, 700) — body text
-- **JetBrains Mono** (400, 500) — code, monospace
+- **Plus Jakarta Sans** (400, 500, 600, 700) - body text
+- **JetBrains Mono** (400, 500) - code, monospace
 
 ## Adding the font files
 

@@ -107,8 +107,8 @@ The CLI connects automatically. When NUTbits starts, it creates a local socket a
 | Command | What it does |
 |---------|-------------|
 | `nutbits` | Interactive TUI dashboard |
-| `nutbits status` | Quick status overview |
-| `nutbits balance` | Per-mint balance breakdown |
+| `nutbits status` | Quick status overview, including payments awaiting reconciliation |
+| `nutbits balance` | Per-mint breakdown, plus allocated and spendable |
 | `nutbits history` | Recent transactions |
 | `nutbits connections` | List NWC connections |
 | `nutbits fees` | Service fee revenue |
@@ -138,7 +138,7 @@ The CLI connects automatically. When NUTbits starts, it creates a local socket a
 
 One NUTbits instance, many NWC connections. Each with its own permissions, spending limits, and **dedicated balance**.
 
-All connections are **dedicated by default** — each gets its own isolated balance starting at 0 sats. You fund them explicitly with `nutbits fund`. The connected app can only spend what you put in. For your own trusted apps, you can opt into shared balance (full wallet access) during setup.
+All connections are **dedicated by default** - each gets its own isolated balance starting at 0 sats. You fund them explicitly with `nutbits fund`. The connected app can only spend what you put in. For your own trusted apps, you can opt into shared balance (full wallet access) during setup.
 
 <p align="center">
   <img src="../assets/Inline_Explaining/inline_cli-connections.svg" alt="Multiple connections with scoped permissions" width="100%">
@@ -146,7 +146,7 @@ All connections are **dedicated by default** — each gets its own isolated bala
 
 ### Create a connection
 
-Just run `nutbits connect` — the guided wizard walks you through it:
+Just run `nutbits connect` - the guided wizard walks you through it:
 
 1. Give it a name
 2. Choose permissions (pay, receive, balance, history, info)
@@ -154,7 +154,7 @@ Just run `nutbits connect` — the guided wizard walks you through it:
 4. Set spending limits (optional)
 5. Lightning Address (optional)
 6. Pick a mint (if you have multiple)
-7. Confirm — get your NWC string
+7. Confirm - get your NWC string
 
 For scripting:
 
@@ -399,6 +399,6 @@ The service runs normally. The socket is never created. No token file, no API, n
 
 ## Related
 
-- [CONSOLE.md](CONSOLE.md) — day-to-day workflows, TUI usage, and tips
-- [SERVICE.md](SERVICE.md) — 24/7 backend service setup with launchd and systemd
-- [INSTALL.md](INSTALL.md) — getting NUTbits up and running
+- [CONSOLE.md](CONSOLE.md) - day-to-day workflows, TUI usage, and tips
+- [SERVICE.md](SERVICE.md) - 24/7 backend service setup with launchd and systemd
+- [INSTALL.md](INSTALL.md) - getting NUTbits up and running

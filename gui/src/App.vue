@@ -34,7 +34,7 @@ onMounted(async () => {
   // If we're on the login page, skip bootstrap
   if (isLoginPage.value) return
 
-  // Token exists (router guard passed) — fetch initial status
+  // Token exists (router guard passed) - fetch initial status
   try {
     await statusStore.fetch()
   } catch (err) {
@@ -49,12 +49,12 @@ onMounted(async () => {
           // fall through
         }
       }
-      // Token is invalid — show helper instead of silently redirecting
+      // Token is invalid - show helper instead of silently redirecting
       openHelper(err.message)
       return
     }
 
-    // Backend unreachable or other error — show helper
+    // Backend unreachable or other error - show helper
     openHelper(err.message)
   }
 })

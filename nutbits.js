@@ -20,6 +20,12 @@ import { createStore } from './store/index.js';
 import { encryptState as encryptStateForRecovery } from './store/crypto-utils.js';
 import { isRestorableNwcConnection } from './store/connection-utils.js';
 import { startApiServer } from './api/server.js';
+import { createLedger } from './ledger.js';
+import { createKeyedMutex } from './lib/mutex.js';
+import { createCounterSource } from './lib/counter-source.js';
+import { createInstanceLock, lockPathFor } from './lib/instance-lock.js';
+import { pollMeltQuote, meltOutcomeFromPoll } from './lib/melt-poll.js';
+import { validateConfig } from './lib/config-validate.js';
 import bolt11Lib from 'bolt11';
 import crypto from 'crypto';
 import fs from 'fs';
@@ -37,6 +43,8 @@ var config = {
     maxRetries:      Number(process.env.NUTBITS_INVOICE_CHECK_MAX_RETRIES || 60),
     checkInterval:   Number(process.env.NUTBITS_INVOICE_CHECK_INTERVAL_SECS || 20),
     fetchTimeout:    Number(process.env.NUTBITS_FETCH_TIMEOUT_MS || 15000),
+    mintTimeout:     Number(process.env.NUTBITS_MINT_TIMEOUT_MS || 60000),
+    meltPollBudget:  Number(process.env.NUTBITS_MELT_POLL_BUDGET_MS || 30000),
     maxPaymentSats:  Number(process.env.NUTBITS_MAX_PAYMENT_SATS || 0),
     dailyLimitSats:  Number(process.env.NUTBITS_DAILY_LIMIT_SATS || 0),
     healthCheckInterval: Number(process.env.NUTBITS_HEALTH_CHECK_INTERVAL_MS || 60000),
@@ -52,8 +60,14 @@ var config = {
     apiPort:             process.env.NUTBITS_API_PORT || null,
     apiToken:            process.env.NUTBITS_API_TOKEN || null,
 };
+
 // Backward compat: mintUrl = first configured mint
 config.mintUrl = config.mintUrls[0];
+
+// Corrected here, before anything reads it. Boot suppresses log output until
+// it has finished drawing, so the notes are surfaced on the boot screen and
+// logged again once logging is live.
+var configNotes = validateConfig(config);
 
 // ── Logging ────────────────────────────────────────────────────────────────
 
@@ -178,6 +192,30 @@ var mintManager = {
     mintCaps: new Map(),      // mintUrl -> { nut09, nut12, nut15, nut17, nut20 }
     orderedMints: [],         // validated mint URLs in priority order
     getActiveWallet: () => mintManager.wallets.get(mintManager.activeMintUrl),
+};
+
+// The per-mint payment lock is held across the melt, and nothing in cashu-ts
+// bounds that call - so a mint that accepts a connection and then stops
+// answering used to block every payment on that mint for the life of the
+// process, with each queued payment holding its reservation open behind it.
+//
+// Racing a timer does not cancel the request; it stops waiting for it. That is
+// exactly the ambiguous case the ledger already models: the funds stay
+// committed until an operator resolves them.
+//
+// `timeoutMs` bounds one call more tightly than the global allowance. The melt
+// quote poll spends a fixed budget over several calls, so each gets what is
+// left of it - otherwise the last call could outlast the budget it belongs to.
+var withMintTimeout = (promise, label, timeoutMs) => {
+    var limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : config.mintTimeout;
+    var timer;
+    var timeout = new Promise((_, reject) => {
+        timer = setTimeout(
+            () => reject(Object.assign(new Error(`${label} timed out after ${limit}ms`), { mintTimeout: true })),
+            limit
+        );
+    });
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 };
 
 var isMintDownError = e => {
@@ -308,43 +346,73 @@ var verifyProofsDleq = (proofs, wallet, mintUrl) => {
     return verified;
 };
 
-// NUT-13: Counter source for deterministic secrets (backed by store)
-var createCounterSource = () => ({
-    reserve: async (keysetId, n) => {
-        var current = (await store.getCounter(keysetId)) || 0;
-        if (n > 0) await store.setCounter(keysetId, current + n);
-        return { start: current, count: n };
-    },
-    advanceToAtLeast: async (keysetId, minNext) => {
-        var current = (await store.getCounter(keysetId)) || 0;
-        if (minNext > current) await store.setCounter(keysetId, minNext);
-    },
-    snapshot: async () => ({}),
-});
+// NUT-13: Counter source for deterministic secrets (backed by store).
+//
+// ONE source for every wallet, on purpose. It is stateless - the cursor lives
+// in the store - but it carries the per-keyset lock that keeps a reservation
+// atomic, and a lock only serializes the callers that share it. cashu-ts calls
+// into this re-entrantly from mintProofsBolt11, wallet.send and
+// meltProofsBolt11, which run concurrently. See lib/counter-source.js for the
+// full argument and the lock order.
+//
+// `store` is read late: this is built at module load, the backend is not
+// wired up until boot.
+var counterSource = createCounterSource({ getStore: () => store, log });
 
 // NUT-13: Create wallet with seed if configured
 var createWalletForMint = (mintUrl) => {
     var opts = config.seed ? {
         bip39seed: hexToBytes(config.seed),
         secretsPolicy: 'deterministic',
-        counterSource: createCounterSource(),
+        counterSource,
     } : {};
     return new Wallet(mintUrl, opts);
 };
 
 // ── Store + Payment Lock ──────────────────────────────────────────────────
 
-var store = null; // initialized at startup
+var store = null;        // initialized at startup
+var ledger = null;       // initialized at startup, immediately after the store
+var instanceLock = null; // held for the lifetime of the process
 
-var paymentLocks = new Map();
-var withPaymentLock = async (mintUrl, fn) => {
-    var prev = paymentLocks.get(mintUrl) || Promise.resolve();
-    var release;
-    paymentLocks.set(mintUrl, new Promise(r => { release = r; }));
-    await prev;
-    try { return await fn(); }
-    finally { release(); }
-};
+// Serializes proof selection per mint, so two melts can never pick the same
+// proofs. This protects the PROOF POOL. It says nothing about which connection
+// is allowed to spend - that is the ledger's job, and the ledger lock is always
+// taken and released outside this one.
+var withPaymentLock = createKeyedMutex();
+
+// Serializes minting per quote. checkAndMintTokens is reachable from four
+// independent callers for the same quote (the poll loop, the NUT-17 socket,
+// NWC lookup_invoice, and POST /receive/check), and it both adds proofs and
+// credits an allocation - so two of them racing could credit twice.
+var withQuoteLock = createKeyedMutex();
+
+// Serializes pay_invoice per (connection, invoice). Event deduplication keys on
+// the Nostr event id, so two DIFFERENT events asking to pay the SAME invoice
+// were never serialized against each other.
+var withInvoiceLock = createKeyedMutex();
+
+// LOCK ORDER, whole process:
+//
+//   withInvoiceLock(connection + invoice)   outermost, held across the payment
+//     -> ledger lock                        taken and RELEASED before the mint
+//     -> withPaymentLock(mintUrl)  or  withQuoteLock(quote)
+//        -> NUT-13 counter lock(keysetId)   inside cashu-ts, see lib/counter-source.js
+//           -> store lock                   (FileStore write mutex / SQL row lock)
+//
+// Every level is a leaf below the one above it and nothing acquires upwards, so
+// the order cannot cycle. Only withInvoiceLock, withPaymentLock and
+// withQuoteLock are ever held across a mint call; the ledger lock and the
+// counter lock are not - that is what keeps a slow mint from freezing balance
+// reads and every other connection's accounting.
+
+// Fields a caller may set on a connection at creation time. Anything not
+// listed here is owned by createNWCconnection itself (keys, NWC string,
+// tx history) or by the ledger (dedicated_balance_msat after creation).
+var CONNECTION_PROFILE_FIELDS = [
+    'label', 'created_at', 'dedicated', 'dedicated_balance_msat',
+    'max_daily_sats', 'max_payment_sats', 'service_fee_ppm', 'service_fee_base',
+];
 
 // ── NUTbits Core ───────────────────────────────────────────────────────────
 
@@ -480,7 +548,6 @@ var nutbits = {
     // Sync versions for non-async contexts (uses cached proofs from last store read)
     _cachedBalance: 0,
     getBalanceSync: () => nutbits._cachedBalance,
-    getBalanceMsatSync: () => nutbits._cachedBalance * 1000,
     refreshBalance: async () => {
         nutbits._cachedBalance = sumProofs(await store.getProofs(mintManager.activeMintUrl));
         return nutbits._cachedBalance;
@@ -500,13 +567,24 @@ var nutbits = {
 
     // Check if a mint quote has been paid, and mint tokens if so (NUT-4)
     // Uses the originating mint's wallet (not necessarily the active one)
-    checkAndMintTokens: async (quote, app_pubkey, maxRetries = 3) => {
+    // Serialized per quote: four independent callers can race on the same
+    // quote (the poll loop, the NUT-17 socket, NWC lookup_invoice, and
+    // POST /receive/check), and this both adds proofs and credits an
+    // allocation. Without the lock two of them could credit the same payment.
+    checkAndMintTokens: async (quote, app_pubkey, maxRetries = 3) => withQuoteLock(quote?.quote || 'unknown-quote', async () => {
         var quoteMintUrl = quote._mintUrl || mintManager.activeMintUrl;
         var quoteWallet = getWalletForMint(quoteMintUrl);
         for (var attempt = 0; attempt < maxRetries; attempt++) {
             try {
-                var status = await quoteWallet.checkMintQuoteBolt11(quote.quote);
+                // Bounded: this is a read, so giving up on it costs nothing.
+                var status = await withMintTimeout(quoteWallet.checkMintQuoteBolt11(quote.quote), 'mint quote check');
                 if (status.state === MintQuoteState.PAID) {
+                    // NOT bounded, deliberately. Abandoning a mint mid-flight
+                    // can leave proofs issued that we never stored, and the
+                    // retry would use a fresh NUT-13 counter - different blinded
+                    // messages, so the mint refuses an already-issued quote and
+                    // the ecash is lost. A hang here blocks only this quote
+                    // (withQuoteLock is keyed per quote), not other payments.
                     var proofs = await quoteWallet.mintProofsBolt11(amountFromQuote(quote), quote.quote);
                     // NUT-12: verify DLEQ proofs
                     proofs = verifyProofsDleq(proofs, quoteWallet, quoteMintUrl);
@@ -529,15 +607,13 @@ var nutbits = {
                             );
                         }
 
-                        // Dedicated connections credit incoming payments to their own balance
+                        // Dedicated connections credit incoming payments to their
+                        // own allocation. Credit the ecash we ACTUALLY received,
+                        // not the amount the invoice claimed: the pool grew by
+                        // exactly this much, so the allocation must too, and the
+                        // invariant stays exact by construction.
                         if (connState.dedicated) {
-                            var receivedMsat = txEntry ? txEntry.amount : (sumProofs(proofs) * 1000);
-                            connState.dedicated_balance_msat = (connState.dedicated_balance_msat || 0) + receivedMsat;
-                            connState.balance = connState.dedicated_balance_msat;
-                            await store.updateConnection(app_pubkey, {
-                                dedicated_balance_msat: connState.dedicated_balance_msat,
-                                balance: connState.dedicated_balance_msat,
-                            });
+                            await ledger.credit(app_pubkey, sumProofs(proofs) * 1000);
                         } else {
                             var bal = await nutbits.getBalanceMsat();
                             connState.balance = bal;
@@ -554,7 +630,7 @@ var nutbits = {
         }
         log.error('checkAndMintTokens: ALL RETRIES EXHAUSTED', { quote: quote.quote, mint: quoteMintUrl });
         return false;
-    },
+    }),
 
     // Poll for invoice payment (NUT-4) - iterative to avoid stack overflow
     pollInvoice: async (quote, app_pubkey) => {
@@ -627,40 +703,73 @@ var nutbits = {
 
     // Pay a Lightning invoice via the mint (NUT-5)
     // Wrapped in per-mint payment lock to prevent concurrent proof selection
-    payInvoice: async (invoice, app_pubkey) => {
+    // `maxMeltMsat` is the ceiling the ledger committed for the melt itself
+    // (service fee excluded, since no proofs leave the pool for it). The
+    // reservation is sized from a percentage estimate, but the mint quotes its
+    // OWN fee_reserve - and if that is larger, spending anyway would take the
+    // difference out of other connections' backing. So the quote is checked
+    // against the ceiling before any proof moves.
+    payInvoice: async (invoice, app_pubkey, maxMeltMsat) => {
         // Snapshot mint URL and wallet BEFORE entering lock - these must not change mid-payment
         var payMintUrl = mintManager.activeMintUrl;
         var payWallet = mintManager.wallets.get(payMintUrl);
-        if (!payWallet) throw new Error('no wallet for active mint');
+
+        // Nothing has been attempted, so every failure below is a definite no:
+        // `settled: false` releases the reservation. Only a failure AFTER the
+        // melt is in flight is ambiguous, and those are handled further down.
+        var notPaid = error => ({ success: false, settled: false, error });
+
+        if (!payWallet) return notPaid('no wallet for active mint');
 
         return withPaymentLock(payMintUrl, async () => {
-            var decoded = bolt11Lib.decode(invoice);
-            var amountSats = decoded.satoshis;
-            if (!amountSats) throw new Error('amountless invoices not supported');
+            var decoded, amountSats;
+            try {
+                decoded = bolt11Lib.decode(invoice);
+                amountSats = decoded.satoshis;
+            } catch (e) {
+                return notPaid(`cannot decode invoice: ${e.message}`);
+            }
+            if (!amountSats) return notPaid('amountless invoices not supported');
 
             // Get melt quote - use snapshotted wallet, no failover mid-payment
             var meltQuote;
             try {
-                meltQuote = await payWallet.createMeltQuoteBolt11(invoice);
+                meltQuote = await withMintTimeout(payWallet.createMeltQuoteBolt11(invoice), 'melt quote');
             } catch (e) {
                 if (isMintDownError(e) && mintManager.orderedMints.length > 1) {
                     await failoverToNextMint(payMintUrl);
                 }
-                throw e; // let caller retry on new mint
+                return notPaid(e.message);
             }
             var totalNeeded = meltQuote.amount + meltQuote.fee_reserve;
+
+            if (maxMeltMsat !== undefined && (totalNeeded * 1000) > maxMeltMsat) {
+                return notPaid(
+                    `payment would cost ${totalNeeded} sats including the mint's ` +
+                    `${meltQuote.fee_reserve} sat fee reserve, more than the ` +
+                    `${Math.floor(maxMeltMsat / 1000)} sats available for it ` +
+                    `(raise NUTBITS_FEE_RESERVE_PCT)`
+                );
+            }
 
             var activeProofs = await store.getProofs(payMintUrl);
             var balance = sumProofs(activeProofs);
             if (totalNeeded > balance) {
-                throw new Error(`insufficient balance: need ${totalNeeded} sats (inc. ${meltQuote.fee_reserve} fee reserve), have ${balance}`);
+                return notPaid(`insufficient balance: need ${totalNeeded} sats (inc. ${meltQuote.fee_reserve} fee reserve), have ${balance}`);
             }
 
-            // Select proofs and pay (bound to snapshotted mint)
-            var { keep, send } = await payWallet.send(totalNeeded, activeProofs);
-
-            // Atomic swap: remove all original proofs, add back keep
-            await store.swapProofs(payMintUrl, { remove: activeProofs, add: keep });
+            // Select proofs and swap them out. Still no melt, so a failure here
+            // is a definite no - and swapProofs is atomic per backend, so there
+            // is nothing half-done to restore.
+            var keep, send;
+            try {
+                var selected = await payWallet.send(totalNeeded, activeProofs);
+                keep = selected.keep;
+                send = selected.send;
+                await store.swapProofs(payMintUrl, { remove: activeProofs, add: keep });
+            } catch (e) {
+                return notPaid(e.message);
+            }
 
             // Helper: restore proofs on failure - MUST NEVER THROW (funds safety)
             var restoreProofs = async (proofsToRestore) => {
@@ -686,8 +795,105 @@ var nutbits = {
                 await nutbits.refreshBalance();
             };
 
+            // ── Ambiguous melt: ask the mint (NUT-05) ──────────────────────
+            //
+            // Past this point the proofs are already at the mint, so "we do not
+            // know" is expensive: the ledger holds the funds until an operator
+            // resolves them by hand. But the melt quote outlives the melt
+            // request, and its state is the mint's own account of what
+            // happened - so ask, and only what the mint will not answer stays a
+            // hold.
+            //
+            // `fallbackRestore` is what this caller would have done unasked. It
+            // applies ONLY when no poll produced a state at all: a mint that
+            // answers PENDING has told us it holds the proofs, and handing them
+            // back then is the very hazard this exists to close.
+            var resolveAmbiguousMelt = async (reason, fallbackRestore) => {
+                var poll = await pollMeltQuote({
+                    // Each read is capped by what is left of the budget as well
+                    // as the usual per-call bound, so the loop cannot outlast
+                    // the budget - it runs with the per-mint payment lock held.
+                    check: remainingMs => withMintTimeout(
+                        payWallet.checkMeltQuoteBolt11(meltQuote.quote),
+                        'melt quote check',
+                        Math.min(config.mintTimeout, remainingMs)
+                    ),
+                    budgetMs: config.meltPollBudget,
+                });
+                var decision = meltOutcomeFromPoll(poll, fallbackRestore);
+
+                if (decision.settled === true) {
+                    // The mint spent the proofs. Change from an overpaid fee
+                    // reserve came back as blinded signatures we can no longer
+                    // unblind - the melt call that held the blinding factors is
+                    // gone - so everything handed over is recorded as spent.
+                    // Understating it would let the difference be spent twice;
+                    // the change is still recoverable with `nutbits restore`.
+                    //
+                    // The cache refresh is swallowed on purpose: this answer is
+                    // the only record that the money moved, and losing it to a
+                    // failed store read would hold funds that are already gone.
+                    try { await nutbits.refreshBalance(); } catch (refreshErr) {
+                        log.warn('balance refresh failed after a polled melt', { error: refreshErr.message });
+                    }
+                    log.warn('melt resolved as PAID by quote poll - proofs NOT restored', {
+                        mint: payMintUrl, quote: meltQuote.quote, polls: poll.polls,
+                        sats: sumProofs(send), reason,
+                    });
+                    return {
+                        success: true,
+                        settled: true,
+                        preimage: poll.quote?.payment_preimage ?? null,
+                        spent_msat: sumProofs(send) * 1000,
+                        fees_paid: (totalNeeded - amountSats) * 1000,
+                    };
+                }
+
+                if (decision.restore) await restoreProofs(send);
+
+                if (decision.settled === false) {
+                    log.info('melt resolved as UNPAID by quote poll - proofs restored', {
+                        mint: payMintUrl, quote: meltQuote.quote, polls: poll.polls, reason,
+                    });
+                    return {
+                        success: false,
+                        settled: false,
+                        error: `${reason} (the mint reports the melt quote UNPAID)`,
+                    };
+                }
+
+                log.error('CRITICAL: melt outcome still unknown after polling the quote', {
+                    mint: payMintUrl,
+                    quote: meltQuote.quote,
+                    state: poll.state || 'no answer',
+                    polls: poll.polls,
+                    pollError: poll.error,
+                    sats: sumProofs(send),
+                    proofs: send.length,
+                    restored: decision.restore,
+                    action: decision.restore
+                        ? 'check the mint, then resolve the held payment'
+                        : 'check the mint, then recover with: nutbits restore',
+                });
+                return { success: false, settled: null, error: reason };
+            };
+
+            // The quote fitted the ledger's ceiling, but proof selection can hand
+            // over more than the quote asked for. Melting that would debit past
+            // the commitment, and the ledger can only absorb the difference by
+            // clamping - which takes it out of another connection's backing.
+            // Nothing has been melted yet, so this is still a clean refusal.
+            var committedSats = sumProofs(send);
+            if (maxMeltMsat !== undefined && (committedSats * 1000) > maxMeltMsat) {
+                await restoreProofs(send);
+                return notPaid(
+                    `proof selection needs ${committedSats} sats for a ${totalNeeded} sat payment, ` +
+                    `more than the ${Math.floor(maxMeltMsat / 1000)} sats committed`
+                );
+            }
+
             try {
-                var meltResult = await payWallet.meltProofsBolt11(meltQuote, send);
+                var meltResult = await withMintTimeout(payWallet.meltProofsBolt11(meltQuote, send), 'melt');
                 if (meltResult.quote.state === 'PAID') {
                     if (meltResult.change && meltResult.change.length) {
                         var verifiedChange = verifyProofsDleq(meltResult.change, payWallet, payMintUrl);
@@ -695,19 +901,63 @@ var nutbits = {
                     }
                     await nutbits.refreshBalance();
                     log.info('payment succeeded', { preimage: meltResult.quote.payment_preimage, paid: amountSats, mint: payMintUrl });
+                    // What actually left the pool: the proofs we handed over,
+                    // less the change that came back. The caller must not
+                    // recompute this from the invoice amount - the mint quotes
+                    // its own figure, and any drift between the two is a debit
+                    // that does not match the proofs it is supposed to record.
+                    var changeSats = sumProofs(meltResult.change || []);
                     return {
                         success: true,
+                        settled: true,
                         preimage: meltResult.quote.payment_preimage,
-                        fees_paid: (totalNeeded - amountSats - sumProofs(meltResult.change || [])) * 1000,
+                        spent_msat: (sumProofs(send) - changeSats) * 1000,
+                        fees_paid: (totalNeeded - amountSats - changeSats) * 1000,
                     };
-                } else {
-                    await restoreProofs(send);
-                    return { success: false, error: 'mint reported payment not paid' };
                 }
+
+                // `settled` tells the ledger whether the money moved:
+                //   true  - it did          false - it definitely did not
+                //   null  - we do not know, so the funds stay committed
+                // UNPAID is the mint's own definite no and needs no second
+                // opinion. Anything else - PENDING included - used to restore
+                // the proofs on a melt the mint had just said it was still
+                // working on; now the quote settles it, and the proofs stay
+                // gone unless the mint says otherwise.
+                if (meltResult.quote.state === 'UNPAID') {
+                    await restoreProofs(send);
+                    return {
+                        success: false,
+                        settled: false,
+                        error: `mint reported quote state: ${meltResult.quote.state}`,
+                    };
+                }
+                log.error('melt outcome unknown - mint reported neither PAID nor UNPAID', {
+                    state: meltResult.quote.state, mint: payMintUrl,
+                });
+                return await resolveAmbiguousMelt(`mint reported quote state: ${meltResult.quote.state}`, false);
             } catch (e) {
-                log.error('melt failed, restoring proofs', { error: e.message, stack: e.stack, name: e.name, status: e.status, code: e.code });
-                await restoreProofs(send);
-                return { success: false, error: e.message };
+                // On a TIMEOUT the melt is known to be in flight, so the proofs
+                // must not come back: re-adding proofs the mint is about to spend
+                // would overstate the balance and fail later payments for reasons
+                // nobody can explain. Racing a timer never cancelled the request,
+                // only stopped waiting for it - so the quote is the one place
+                // that can still say how it ended.
+                if (e.mintTimeout) {
+                    log.error('melt timed out with proofs in flight - asking the mint', {
+                        mint: payMintUrl,
+                        sats: sumProofs(send),
+                        proofs: send.length,
+                    });
+                    return await resolveAmbiguousMelt(e.message, false);
+                }
+                // Any other throw is ambiguous too, and the melt may never have
+                // been sent - which is why this is the one path that still falls
+                // back to restoring. It asks first: the throw can also come from
+                // the change handling AFTER a paid melt, and restoring there
+                // hands back ecash the mint has already spent.
+                log.error('melt failed, resolving against the melt quote', { error: e.message, stack: e.stack, name: e.name, status: e.status, code: e.code });
+                return await resolveAmbiguousMelt(e.message, true);
             }
         });
     },
@@ -715,7 +965,14 @@ var nutbits = {
 
     // ── NWC Connection ─────────────────────────────────────────────────────
 
-    createNWCconnection: async (mymint, permissions = ['pay_invoice', 'get_balance', 'make_invoice', 'lookup_invoice', 'list_transactions', 'get_info'], myrelays = config.relays, app_pubkey, waitForRelayReady = true, lud16 = null) => {
+    // `profile` carries everything the caller wants the connection to be born
+    // with. It is applied BEFORE the record is persisted and before any relay
+    // subscription starts, and the new pubkey is returned rather than inferred.
+    // Both matter: setting `dedicated` afterwards left a window in which a live
+    // connection had full shared-wallet access, and callers that diffed the key
+    // map to find "the new one" could attribute the wrong connection when two
+    // creations overlapped.
+    createNWCconnection: async (mymint, permissions = ['pay_invoice', 'get_balance', 'make_invoice', 'lookup_invoice', 'list_transactions', 'get_info'], myrelays = config.relays, app_pubkey, waitForRelayReady = true, profile = null) => {
         mymint = validateMintUrl(mymint);
 
         var getRecipientFromNostrEvent = event => {
@@ -773,13 +1030,17 @@ var nutbits = {
         };
 
         // ── Daily spend tracking (persisted to store) ────────────────
-        var trackSpend = async amountSats => {
+        // Keyed on the pubkey the event was addressed to, never the closure's.
+        // They normally match because the relay subscription filters on '#p',
+        // but nothing re-checks that, and charging the wrong connection's daily
+        // limit would be silent.
+        var trackSpend = async (pubkey, amountSats) => {
             var today = new Date().toISOString().slice(0, 10);
-            await store.addDailySpend(app_pubkey, today, amountSats);
+            await store.addDailySpend(pubkey, today, amountSats);
         };
-        var getDailySpend = async () => {
+        var getDailySpend = async pubkey => {
             var today = new Date().toISOString().slice(0, 10);
-            return await store.getDailySpend(app_pubkey, today);
+            return await store.getDailySpend(pubkey, today);
         };
 
         // ── Handle NWC Events ──────────────────────────────────────────
@@ -864,20 +1125,13 @@ var nutbits = {
 
                 // ── get_balance ────────────────────────────────────────
                 if (command.method === 'get_balance') {
-                    var bal;
-                    if (state.dedicated) {
-                        // Dedicated connections have their own isolated balance
-                        bal = state.dedicated_balance_msat || 0;
-                    } else {
-                        // Non-dedicated connections see global balance minus dedicated allocations
-                        var globalBal = await nutbits.getBalanceMsat();
-                        var allocatedMsat = 0;
-                        for (var [, connInfo] of Object.entries(nutbits.state.nostr_state.nwc_info)) {
-                            if (connInfo.dedicated && !connInfo.revoked) allocatedMsat += (connInfo.dedicated_balance_msat || 0);
-                        }
-                        bal = Math.max(0, globalBal - allocatedMsat);
-                    }
-                    nutbits.state.nostr_state.nwc_info[evtAppPubkey].balance = bal;
+                    // One number, one source. A dedicated connection sees its own
+                    // allocation; a shared one sees the pool minus every
+                    // allocation. Both have in-flight payments subtracted, so a
+                    // client is never told it holds money it has already
+                    // committed. This is the same figure pay_invoice reserves
+                    // against, which is what keeps the two from disagreeing.
+                    var bal = await ledger.balanceFor(evtAppPubkey);
                     return await sendNWCResponse(state,
                         nwcResult(command.method, { balance: bal }),
                         event.pubkey, event.id, evtAppPubkey);
@@ -891,7 +1145,16 @@ var nutbits = {
                             nwcError(command.method, 'OTHER', 'amount must be in millisats and end in 000'),
                             event.pubkey, event.id, evtAppPubkey);
                     }
-                    var amountSats = Math.floor(params.amount / 1000);
+                    // Normalise before storing: params.amount is client-supplied
+                    // and was previously written into tx_history verbatim, so a
+                    // string amount corrupted every later arithmetic on it.
+                    var amountMsat = Number(params.amount);
+                    if (!Number.isSafeInteger(amountMsat)) {
+                        return await sendNWCResponse(state,
+                            nwcError(command.method, 'OTHER', 'amount must be a whole number of millisats'),
+                            event.pubkey, event.id, evtAppPubkey);
+                    }
+                    var amountSats = Math.floor(amountMsat / 1000);
                     if (amountSats <= 0 || amountSats > 2_100_000_000_000_000) {
                         return await sendNWCResponse(state,
                             nwcError(command.method, 'OTHER', 'amount out of range'),
@@ -903,7 +1166,7 @@ var nutbits = {
                     state.tx_history[pmthash] = {
                         quote,
                         quoteMintUrl: quote._mintUrl || mintManager.activeMintUrl,
-                        amount: params.amount,
+                        amount: amountMsat,
                         invoice: quote.request,
                         type: 'incoming',
                         description: params.description || '',
@@ -996,169 +1259,167 @@ var nutbits = {
                     var pmthash = getInvoicePmthash(invoice);
                     var invoice_amt = decodedInvoice.satoshis;
 
-                    // Reject duplicate payment for same invoice
-                    if (state.tx_history[pmthash]?.paid) {
-                        return await sendNWCResponse(state,
-                            nwcResult(command.method, { preimage: state.tx_history[pmthash].preimage, fees_paid: state.tx_history[pmthash].fees_paid || 0 }),
-                            event.pubkey, event.id, evtAppPubkey);
-                    }
+                    // Serialized per (connection, invoice). Two events for the SAME
+                    // invoice used to race: both passed the duplicate check below,
+                    // both paid, and the loser then wrote its err_msg onto the
+                    // winner's record - which getTxState reads before settled_at,
+                    // so a successful payment reported itself as failed. Serialized,
+                    // the second request simply returns the first one's preimage.
+                    return await withInvoiceLock(evtAppPubkey + ':' + pmthash, async () => {
+                        // Reject duplicate payment for same invoice
+                        if (state.tx_history[pmthash]?.paid) {
+                            return await sendNWCResponse(state,
+                                nwcResult(command.method, { preimage: state.tx_history[pmthash].preimage, fees_paid: state.tx_history[pmthash].fees_paid || 0 }),
+                                event.pubkey, event.id, evtAppPubkey);
+                        }
 
-                    // Store tx
-                    state.tx_history[pmthash] = {
-                        type: 'outgoing',
-                        invoice,
-                        description: getInvoiceDescription(invoice),
-                        description_hash: getInvoiceDeschash(invoice),
-                        preimage: '',
-                        payment_hash: pmthash,
-                        amount: Number(decodedInvoice.millisatoshis),
-                        fees_paid: 0,
-                        created_at: decodedInvoice.timestamp,
-                        expires_at: decodedInvoice.timeExpireDate,
-                        settled_at: null,
-                        paid: false,
-                        metadata: {},
-                    };
+                        // Store tx
+                        state.tx_history[pmthash] = {
+                            type: 'outgoing',
+                            invoice,
+                            description: getInvoiceDescription(invoice),
+                            description_hash: getInvoiceDeschash(invoice),
+                            preimage: '',
+                            payment_hash: pmthash,
+                            amount: Number(decodedInvoice.millisatoshis),
+                            fees_paid: 0,
+                            created_at: decodedInvoice.timestamp,
+                            expires_at: decodedInvoice.timeExpireDate,
+                            settled_at: null,
+                            paid: false,
+                            metadata: {},
+                        };
 
-                    await store.setTx(evtAppPubkey, pmthash, state.tx_history[pmthash]);
+                        await store.setTx(evtAppPubkey, pmthash, state.tx_history[pmthash]);
 
-                    if (!invoice_amt) {
-                        state.tx_history[pmthash].err_msg = 'amountless invoices not supported';
-                        await store.updateTx(evtAppPubkey, pmthash, { err_msg: state.tx_history[pmthash].err_msg });
-                        return await sendNWCResponse(state,
-                            nwcError(command.method, 'NOT_IMPLEMENTED', 'amountless invoices not supported'),
-                            event.pubkey, event.id, evtAppPubkey);
-                    }
+                        if (!invoice_amt) {
+                            state.tx_history[pmthash].err_msg = 'amountless invoices not supported';
+                            await store.updateTx(evtAppPubkey, pmthash, { err_msg: state.tx_history[pmthash].err_msg });
+                            return await sendNWCResponse(state,
+                                nwcError(command.method, 'NOT_IMPLEMENTED', 'amountless invoices not supported'),
+                                event.pubkey, event.id, evtAppPubkey);
+                        }
 
-                    // Spend limits - enforce both global AND per-connection limits (stricter wins)
-                    var effectiveMaxPayment = config.maxPaymentSats || 0;
-                    var connMaxPayment = state.max_payment_sats || 0;
-                    if (connMaxPayment && (!effectiveMaxPayment || connMaxPayment < effectiveMaxPayment)) effectiveMaxPayment = connMaxPayment;
-                    if (effectiveMaxPayment && invoice_amt > effectiveMaxPayment) {
-                        return await sendNWCResponse(state,
-                            nwcError(command.method, 'QUOTA_EXCEEDED', `exceeds per-payment limit of ${effectiveMaxPayment} sats`),
-                            event.pubkey, event.id, evtAppPubkey);
-                    }
+                        // Spend limits - enforce both global AND per-connection limits (stricter wins)
+                        var effectiveMaxPayment = config.maxPaymentSats || 0;
+                        var connMaxPayment = state.max_payment_sats || 0;
+                        if (connMaxPayment && (!effectiveMaxPayment || connMaxPayment < effectiveMaxPayment)) effectiveMaxPayment = connMaxPayment;
+                        if (effectiveMaxPayment && invoice_amt > effectiveMaxPayment) {
+                            var quotaMsg = `exceeds per-payment limit of ${effectiveMaxPayment} sats`;
+                            state.tx_history[pmthash].err_msg = quotaMsg;
+                            await store.updateTx(evtAppPubkey, pmthash, { err_msg: quotaMsg });
+                            return await sendNWCResponse(state,
+                                nwcError(command.method, 'QUOTA_EXCEEDED', quotaMsg),
+                                event.pubkey, event.id, evtAppPubkey);
+                        }
 
-                    var effectiveDailyLimit = config.dailyLimitSats || 0;
-                    var connDailyLimit = state.max_daily_sats || 0;
-                    if (connDailyLimit && (!effectiveDailyLimit || connDailyLimit < effectiveDailyLimit)) effectiveDailyLimit = connDailyLimit;
-                    if (effectiveDailyLimit && ((await getDailySpend()) + invoice_amt) > effectiveDailyLimit) {
-                        return await sendNWCResponse(state,
-                            nwcError(command.method, 'QUOTA_EXCEEDED', `exceeds daily limit of ${effectiveDailyLimit} sats`),
-                            event.pubkey, event.id, evtAppPubkey);
-                    }
+                        var effectiveDailyLimit = config.dailyLimitSats || 0;
+                        var connDailyLimit = state.max_daily_sats || 0;
+                        if (connDailyLimit && (!effectiveDailyLimit || connDailyLimit < effectiveDailyLimit)) effectiveDailyLimit = connDailyLimit;
+                        if (effectiveDailyLimit && ((await getDailySpend(evtAppPubkey)) + invoice_amt) > effectiveDailyLimit) {
+                            var dailyMsg = `exceeds daily limit of ${effectiveDailyLimit} sats`;
+                            state.tx_history[pmthash].err_msg = dailyMsg;
+                            await store.updateTx(evtAppPubkey, pmthash, { err_msg: dailyMsg });
+                            return await sendNWCResponse(state,
+                                nwcError(command.method, 'QUOTA_EXCEEDED', dailyMsg),
+                                event.pubkey, event.id, evtAppPubkey);
+                        }
 
-                    // Service fee (outgoing only - 0 by default)
-                    var serviceFee = calcServiceFee(invoice_amt, state);
-                    var totalNeededWithFee = invoice_amt + serviceFee;
+                        // Service fee (outgoing only - 0 by default)
+                        var serviceFee = calcServiceFee(invoice_amt, state);
+                        var totalNeededWithFee = invoice_amt + serviceFee;
 
-                    // Fee reserve check (includes service fee)
-                    if (state.dedicated) {
-                        // Dedicated connections spend from their own isolated balance
-                        var dedicatedBal = state.dedicated_balance_msat || 0;
-                        var maxSpendable = Math.floor((1 - config.feeReservePct) * dedicatedBal);
-                        if (maxSpendable - (totalNeededWithFee * 1000) < 0) {
-                            var err_msg = `insufficient balance (${Math.floor(dedicatedBal / 1000)} sats available, ${totalNeededWithFee} sats needed${serviceFee ? ` incl. ${serviceFee} service fee` : ''})`;
+                        var serviceFeeMsat = serviceFee * 1000;
+
+                        // Commit the funds BEFORE paying, and settle against what was
+                        // actually spent once the mint has answered. Reserving up
+                        // front is what stops two payments from both passing a check
+                        // and both going out; the ledger also decides whether this
+                        // connection spends from its own allocation or the shared
+                        // pot, applies the fee reserve, and refuses anything already
+                        // committed to a payment still in flight.
+                        var result;
+                        try {
+                            result = await ledger.withReservation(evtAppPubkey, totalNeededWithFee * 1000, async committedMsat => {
+                                // The service fee never leaves the proof pool, so it is
+                                // not part of what the melt itself may cost.
+                                var paid = await nutbits.payInvoice(invoice, evtAppPubkey, committedMsat - serviceFeeMsat);
+                                return {
+                                    settled: paid.success ? true : paid.settled,
+                                    spentMsat: paid.success ? (paid.spent_msat || 0) + serviceFeeMsat : 0,
+                                    value: paid,
+                                };
+                            });
+                        } catch (e) {
+                            if (e.code !== 'INSUFFICIENT_BALANCE') throw e;
+                            // Same wording as before, composed from the ledger's
+                            // structured fields. 'pool' means the proofs are not
+                            // there right now, which is worth telling apart from an
+                            // allocation that is genuinely spent.
+                            var err_msg = e.scope === 'pool' && state.dedicated
+                                ? 'wallet proofs temporarily insufficient - try again shortly'
+                                : `insufficient balance (${Math.floor(e.availableMsat / 1000)} sats available, ${totalNeededWithFee} sats needed${serviceFee ? ` incl. ${serviceFee} service fee` : ''})`;
                             state.tx_history[pmthash].err_msg = err_msg;
                             await store.updateTx(evtAppPubkey, pmthash, { err_msg });
                             return await sendNWCResponse(state,
                                 nwcError(command.method, 'INSUFFICIENT_BALANCE', err_msg),
                                 event.pubkey, event.id, evtAppPubkey);
                         }
-                        // Safety: also verify global proof pool can cover it
-                        var globalBal = await nutbits.getBalanceMsat();
-                        if (Math.floor((1 - config.feeReservePct) * globalBal) - (totalNeededWithFee * 1000) < 0) {
-                            var err_msg = 'wallet proofs temporarily insufficient — try again shortly';
-                            state.tx_history[pmthash].err_msg = err_msg;
-                            await store.updateTx(evtAppPubkey, pmthash, { err_msg });
+
+                        if (!result.success) {
+                            state.tx_history[pmthash].err_msg = result.error;
+                            await store.updateTx(evtAppPubkey, pmthash, { err_msg: result.error });
                             return await sendNWCResponse(state,
-                                nwcError(command.method, 'INSUFFICIENT_BALANCE', err_msg),
+                                nwcError(command.method, 'PAYMENT_FAILED', result.error),
                                 event.pubkey, event.id, evtAppPubkey);
                         }
-                    } else {
-                        // Non-dedicated connections: spend from global balance minus dedicated allocations
-                        var globalBalMsat = await nutbits.getBalanceMsat();
-                        var totalAllocatedMsat = 0;
-                        for (var [, connInfo] of Object.entries(nutbits.state.nostr_state.nwc_info)) {
-                            if (connInfo.dedicated && !connInfo.revoked) totalAllocatedMsat += (connInfo.dedicated_balance_msat || 0);
+
+                        // fees_paid = Lightning routing fees ONLY (from the mint)
+                        // service_fee = our operator fee, separate - never mixed
+                        var routingFees = result.fees_paid || 0;
+
+                        state.tx_history[pmthash].preimage = result.preimage;
+                        state.tx_history[pmthash].settled_at = Math.floor(Date.now() / 1000);
+                        state.tx_history[pmthash].paid = true;
+                        state.tx_history[pmthash].fees_paid = routingFees;
+                        state.tx_history[pmthash].service_fee = serviceFeeMsat;
+
+                        // A dedicated connection's allocation was already debited by
+                        // the ledger when the reservation settled. Shared connections
+                        // hold no allocation, so only their display cache is refreshed.
+                        if (!state.dedicated) {
+                            var bal = await nutbits.getBalanceMsat();
+                            state.balance = bal;
+                            await store.updateConnection(evtAppPubkey, { balance: bal });
                         }
-                        var availableMsat = globalBalMsat - totalAllocatedMsat;
-                        var maxSpendable = Math.floor((1 - config.feeReservePct) * availableMsat);
-                        if (maxSpendable - (totalNeededWithFee * 1000) < 0) {
-                            var availableSats = Math.max(0, Math.floor(availableMsat / 1000));
-                            var err_msg = `insufficient balance (${availableSats} sats available, ${totalNeededWithFee} sats needed${serviceFee ? ` incl. ${serviceFee} service fee` : ''})`;
-                            state.tx_history[pmthash].err_msg = err_msg;
-                            await store.updateTx(evtAppPubkey, pmthash, { err_msg });
-                            return await sendNWCResponse(state,
-                                nwcError(command.method, 'INSUFFICIENT_BALANCE', err_msg),
-                                event.pubkey, event.id, evtAppPubkey);
-                        }
-                    }
 
-                    // Pay via cashu-ts
-                    var result = await nutbits.payInvoice(invoice, evtAppPubkey);
-
-                    if (!result.success) {
-                        state.tx_history[pmthash].err_msg = result.error;
-                        await store.updateTx(evtAppPubkey, pmthash, { err_msg: result.error });
-                        return await sendNWCResponse(state,
-                            nwcError(command.method, 'PAYMENT_FAILED', result.error),
-                            event.pubkey, event.id, evtAppPubkey);
-                    }
-
-                    // fees_paid = Lightning routing fees ONLY (from the mint)
-                    // service_fee = our operator fee, separate - never mixed
-                    var routingFees = result.fees_paid || 0;
-                    var serviceFeeMsat = serviceFee * 1000;
-
-                    state.tx_history[pmthash].preimage = result.preimage;
-                    state.tx_history[pmthash].settled_at = Math.floor(Date.now() / 1000);
-                    state.tx_history[pmthash].paid = true;
-                    state.tx_history[pmthash].fees_paid = routingFees;
-                    state.tx_history[pmthash].service_fee = serviceFeeMsat;
-
-                    // Update balance — dedicated connections deduct from their own pool
-                    if (state.dedicated) {
-                        var totalSpentMsat = (invoice_amt * 1000) + routingFees + serviceFeeMsat;
-                        state.dedicated_balance_msat = Math.max(0, (state.dedicated_balance_msat || 0) - totalSpentMsat);
-                        state.balance = state.dedicated_balance_msat;
-                        await store.updateConnection(evtAppPubkey, {
-                            dedicated_balance_msat: state.dedicated_balance_msat,
-                            balance: state.dedicated_balance_msat,
+                        await store.updateTx(evtAppPubkey, pmthash, {
+                            preimage: result.preimage,
+                            settled_at: state.tx_history[pmthash].settled_at,
+                            paid: true,
+                            fees_paid: routingFees,
+                            service_fee: serviceFeeMsat,
                         });
-                    } else {
-                        var bal = await nutbits.getBalanceMsat();
-                        state.balance = bal;
-                        await store.updateConnection(evtAppPubkey, { balance: bal });
-                    }
+                        await trackSpend(evtAppPubkey, invoice_amt);
 
-                    await store.updateTx(evtAppPubkey, pmthash, {
-                        preimage: result.preimage,
-                        settled_at: state.tx_history[pmthash].settled_at,
-                        paid: true,
-                        fees_paid: routingFees,
-                        service_fee: serviceFeeMsat,
+                        if (serviceFee > 0) {
+                            log.info('service fee collected', { sats: serviceFee, payment_hash: pmthash });
+                        }
+
+                        // NIP-47 notification: payment_sent
+                        nutbits.sendNotification(evtAppPubkey, 'payment_sent', nutbits.formatTx(state.tx_history[pmthash])).catch(e =>
+                            log.debug('payment_sent notification failed', { error: e.message })
+                        );
+
+                        // NWC response - fees_paid is routing only, service_fee is additional metadata
+                        // Clients that understand service_fee can display the breakdown
+                        // Clients that don't will just see the routing fees (standard NIP-47)
+                        return await sendNWCResponse(state, nwcResult('pay_invoice', {
+                            preimage: result.preimage,
+                            fees_paid: routingFees,
+                            service_fee: serviceFeeMsat,
+                        }), event.pubkey, event.id, evtAppPubkey);
                     });
-                    await trackSpend(invoice_amt);
-
-                    if (serviceFee > 0) {
-                        log.info('service fee collected', { sats: serviceFee, payment_hash: pmthash });
-                    }
-
-                    // NIP-47 notification: payment_sent
-                    nutbits.sendNotification(evtAppPubkey, 'payment_sent', nutbits.formatTx(state.tx_history[pmthash])).catch(e =>
-                        log.debug('payment_sent notification failed', { error: e.message })
-                    );
-
-                    // NWC response - fees_paid is routing only, service_fee is additional metadata
-                    // Clients that understand service_fee can display the breakdown
-                    // Clients that don't will just see the routing fees (standard NIP-47)
-                    return await sendNWCResponse(state, nwcResult('pay_invoice', {
-                        preimage: result.preimage,
-                        fees_paid: routingFees,
-                        service_fee: serviceFeeMsat,
-                    }), event.pubkey, event.id, evtAppPubkey);
                 }
 
                 // ── Unknown method fallback ───────────────────────────
@@ -1254,10 +1515,11 @@ var nutbits = {
             var user_secret = bytesToHex(generateSecretKey());
             var user_pubkey = getPublicKey(hexToBytes(user_secret));
             var relayParams = myrelays.map(r => `relay=${encodeURIComponent(r)}`).join('&');
+            var lud16 = profile?.lud16 || null;
             var nwc_string = `nostr+walletconnect://${app_pubkey_new}?${relayParams}&secret=${user_secret}`;
             if (lud16) nwc_string += `&lud16=${encodeURIComponent(lud16)}`;
 
-            nutbits.state.nostr_state.nwc_info[app_pubkey_new] = {
+            var record = {
                 permissions,
                 mymint,
                 nwc_string,
@@ -1268,10 +1530,17 @@ var nutbits = {
                 relay: myrelays[0],
                 balance: 0,
                 tx_history: {},
-                lud16: lud16 || null,
+                lud16,
             };
+            // Whitelisted, so a caller can never overwrite the keys or the
+            // NWC string by passing them through as profile fields.
+            for (var field of CONNECTION_PROFILE_FIELDS) {
+                if (profile && profile[field] !== undefined) record[field] = profile[field];
+            }
+
+            nutbits.state.nostr_state.nwc_info[app_pubkey_new] = record;
             app_pubkey = app_pubkey_new;
-            await store.setConnection(app_pubkey, nutbits.state.nostr_state.nwc_info[app_pubkey]);
+            await store.setConnection(app_pubkey, record);
         }
 
         // Start relay connection in the background so slow or unreachable
@@ -1294,7 +1563,10 @@ var nutbits = {
         if (connected) log.info('NWC connection ready');
         else log.warn('no relays connected - retrying in background');
 
-        return nutbits.state.nostr_state.nwc_info[app_pubkey]?.nwc_string;
+        return {
+            app_pubkey,
+            nwc_string: nutbits.state.nostr_state.nwc_info[app_pubkey]?.nwc_string,
+        };
     },
 };
 
@@ -1518,7 +1790,7 @@ var bootWait = ms => new Promise(r => setTimeout(r, ms));
                 fs.appendFileSync(envPath, `NUTBITS_SEED=${config.seed}\n`, { mode: 0o600 });
             }
         } catch (e) {
-            // Non-fatal — user will still see the seed in the boot output
+            // Non-fatal - user will still see the seed in the boot output
         }
     }
 
@@ -1528,6 +1800,34 @@ var bootWait = ms => new Promise(r => setTimeout(r, ms));
 
     // Buffer boot warnings to show after the clean checks
     var bootWarnings = [];
+
+    // ── Config validation ─────────────────────────────────────────
+    for (var note of configNotes) {
+        bootWarnings.push(`  ${c.yellow}!${c.reset}  ${c.yellow}${note}${c.reset}`);
+    }
+
+    // ── Single instance ───────────────────────────────────────────
+    // Before the store opens: two processes on one state backend double-spend.
+    instanceLock = createInstanceLock(lockPathFor(config));
+    var claimed = instanceLock.acquire();
+    if (!claimed.ok) {
+        console.log('');
+        console.log(`  ${c.red}${c.bold}NUTbits is already running${c.reset}`);
+        if (claimed.heldBy) {
+            console.log(`  ${c.dim}Another instance (pid ${claimed.heldBy}) holds ${instanceLock.path}${c.reset}`);
+        } else {
+            console.log(`  ${c.dim}${claimed.error}${c.reset}`);
+        }
+        console.log('');
+        console.log(`  ${c.dim}Two instances sharing one state backend can spend the same${c.reset}`);
+        console.log(`  ${c.dim}ecash twice. Stop the other one first: npm run nutbits:stop${c.reset}`);
+        console.log(`  ${c.dim}If no instance is running, remove the lock file by hand.${c.reset}`);
+        console.log('');
+        process.exit(1);
+    }
+    // Released on every exit path, including the fatal ones further down.
+    // 'exit' handlers run synchronously and release() does no async work.
+    process.on('exit', () => instanceLock.release());
 
     // ── Relay URL Validation ─────────────────────────────────────
     for (var relayUrl of config.relays) {
@@ -1546,8 +1846,26 @@ var bootWait = ms => new Promise(r => setTimeout(r, ms));
     }
 
     // ── Storage ───────────────────────────────────────────────────
+    // Reservations left by a previous process, restored held. Reported below,
+    // with the transaction scan, because they are two views of one situation.
+    var ledgerRestore = { durable: false, restored: 0, holds: [] };
     try {
         store = await createStore(config, log);
+        // The ledger owns every allocation write and must exist before any
+        // connection can go live. Its accessors are lazy, so it is safe to
+        // build here, before the wallet and the connection cache are loaded.
+        ledger = createLedger({
+            store,
+            config,
+            log,
+            getConnections: () => nutbits.state.nostr_state.nwc_info,
+            listMints: () => mintManager.orderedMints,
+        });
+        // Read committed funds back BEFORE anything can spend. A payment that
+        // was in flight when the last process died returns as a hold, so the
+        // pool it was drawn from is not handed out twice while an operator
+        // works out what the mint did with it.
+        ledgerRestore = await ledger.restore();
         bootLine(`${c.green}●${c.reset}`, 'Storage', `${config.stateBackend}`);
     } catch (e) {
         bootLine(`${c.red}✗${c.reset}`, 'Storage', `failed: ${e.message}`);
@@ -1611,8 +1929,100 @@ var bootWait = ms => new Promise(r => setTimeout(r, ms));
         // Do not block boot on first relay readiness.
         // A slow or unreachable relay should not prevent the API and GUI
         // from starting on a VPS or under systemd.
-        nwcString = await nutbits.createNWCconnection(mintManager.activeMintUrl, undefined, config.relays, undefined, false);
+        // A first-run connection is dedicated like every other, and starts empty.
+        nwcString = (await nutbits.createNWCconnection(
+            mintManager.activeMintUrl, undefined, config.relays, undefined, false,
+            { dedicated: true, dedicated_balance_msat: 0, created_at: Math.floor(Date.now() / 1000) }
+        )).nwc_string;
         connSp.stop(`${c.green}●${c.reset}`, `1 created (see NWC string below)`);
+    }
+
+    // ── Interrupted payments ──────────────────────────────────────
+    // TWO SIGNALS, ONE SITUATION - reported together so a single interrupted
+    // payment is not counted twice.
+    //
+    //   1. The ledger's reservation, restored above and held. This is the one
+    //      that matters: it keeps the funds committed and it names an id an
+    //      operator can resolve. It covers CLI/GUI payments too, whose
+    //      transaction record is only written after the melt returns.
+    //   2. The transaction record, written BEFORE the melt, so an outgoing
+    //      payment that is neither paid nor failed is one whose outcome we
+    //      never learned. It carries the payment hash - the thing you actually
+    //      ask the mint about - which the reservation does not.
+    //
+    // Neither can be matched to the other: the reservation record carries no
+    // payment hash. That is deliberate - the ledger's contract is about
+    // amounts, not about which invoice - so rather than guess at a pairing,
+    // both are reported as one item with both facets. Each then stops
+    // repeating on its own terms: the transaction is stamped once and never
+    // reported again, the hold persists until an operator resolves it, so by
+    // the next boot only the unresolved half is still speaking up.
+    var restoredHolds = ledgerRestore.holds || [];
+    var interrupted = [];
+    for (var connPk in nutbits.state.nostr_state.nwc_info) {
+        var txs = nutbits.state.nostr_state.nwc_info[connPk]?.tx_history || {};
+        for (var txHash in txs) {
+            var tx = txs[txHash];
+            if (tx && tx.type === 'outgoing' && !tx.paid && !tx.err_msg) {
+                interrupted.push({
+                    pubkey: connPk,
+                    hash: txHash,
+                    sats: Math.floor((Number(tx.amount) || 0) / 1000),
+                });
+            }
+        }
+    }
+    if (interrupted.length > 0 || restoredHolds.length > 0) {
+        log.error('RECONCILE: payments with no recorded outcome', {
+            held_reservations: restoredHolds.length,
+            held_sats: restoredHolds.reduce((sum, h) => sum + h.sats, 0),
+            unrecorded_transactions: interrupted.length,
+            holds: restoredHolds.slice(0, 20).map(h => ({
+                id: h.id,
+                connection: h.pubkey ? h.pubkey.slice(0, 8) + '...' : 'shared',
+                sats: h.sats,
+            })),
+            payments: interrupted.slice(0, 20).map(p => ({
+                connection: p.pubkey.slice(0, 8) + '...',
+                payment_hash: p.hash.slice(0, 12) + '...',
+                sats: p.sats,
+            })),
+        });
+
+        // One line, both numbers, because the same payment usually appears in
+        // both. The hold is what the operator acts on, so it leads.
+        var reconcileParts = [];
+        if (restoredHolds.length > 0) {
+            reconcileParts.push(`${restoredHolds.length} payment${restoredHolds.length === 1 ? '' : 's'} still committed from a previous run`);
+        }
+        if (interrupted.length > 0) {
+            reconcileParts.push(`${interrupted.length} transaction${interrupted.length === 1 ? '' : 's'} with no recorded outcome`);
+        }
+        var reconcileHint = restoredHolds.length > 0 && interrupted.length > 0
+            ? ' - likely the same payments seen from both sides. Check the mint, then resolve each hold'
+            : (restoredHolds.length > 0 ? ' - check the mint, then resolve each hold' : ' - check the mint');
+        bootWarnings.push(`  ${c.yellow}!${c.reset}  ${c.yellow}${reconcileParts.join(', ')}${reconcileHint} (details in logs)${c.reset}`);
+
+        // Stamp the transactions so this reports each payment once rather than
+        // on every boot forever. `paid` is untouched: if one did settle at the
+        // mint the record stays unpaid, which is what makes it worth
+        // reconciling. The holds are NOT stamped - they are meant to keep
+        // reporting until resolved, because they are still holding funds.
+        for (var flagged of interrupted) {
+            var record = nutbits.state.nostr_state.nwc_info[flagged.pubkey]?.tx_history?.[flagged.hash];
+            if (record) record.err_msg = 'outcome unknown - interrupted before it was recorded';
+            await store.updateTx(flagged.pubkey, flagged.hash, {
+                err_msg: 'outcome unknown - interrupted before it was recorded',
+            }).catch(() => {});
+        }
+    }
+
+    // A backend that cannot persist reservations is a fund-safety gap, not a
+    // detail: it is the state this release exists to remove.
+    if (!ledgerRestore.durable) {
+        bootWarnings.push(`  ${c.yellow}!${c.reset}  ${c.yellow}This storage backend cannot persist payment reservations - a crash mid-payment will forget committed funds${c.reset}`);
+    } else if (ledgerRestore.error) {
+        bootWarnings.push(`  ${c.yellow}!${c.reset}  ${c.yellow}Could not read persisted reservations - committed funds may be unaccounted for (details in logs)${c.reset}`);
     }
 
     // ── Relays - check status after connections established ───────
@@ -1669,6 +2079,7 @@ var bootWait = ms => new Promise(r => setTimeout(r, ms));
             await startApiServer({
                 nutbits,
                 store,
+                ledger,
                 mintManager,
                 config,
                 log,
@@ -1742,7 +2153,7 @@ var bootWait = ms => new Promise(r => setTimeout(r, ms));
             console.log(`  ${c.bold}${nwcString.slice(i, i + lineW)}${c.reset}`);
         }
         console.log('');
-        console.log(`  ${c.yellow}${c.bold}Copy this now${c.reset} ${c.dim}— it won't be shown again on startup.${c.reset}`);
+        console.log(`  ${c.yellow}${c.bold}Copy this now${c.reset} ${c.dim}- it won't be shown again on startup.${c.reset}`);
         console.log(`  ${c.dim}You can always retrieve it later: ${c.white}nutbits export connections${c.reset}`);
     }
 
@@ -1806,6 +2217,7 @@ var bootWait = ms => new Promise(r => setTimeout(r, ms));
 
     // Restore log level
     log._level = savedLogLevel;
+    for (var cfgNote of configNotes) log.warn('CONFIG: ' + cfgNote);
 
     // Enter live mode: clear screen, status bar + formatted log stream
     installLiveLogger();

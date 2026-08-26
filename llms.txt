@@ -27,7 +27,7 @@ License: AGPL-3.0. Author: DoktorShift.
 - Proof restoration failures write encrypted recovery files instead of logging secrets.
 - NUTBITS_SEED is auto-generated on first run and automatically saved to the `.env` file. Users should back up their `.env` or copy the seed to a password manager. Without the seed, proof recovery (NUT-09, NUT-13) is impossible. The seed is never printed to stdout/logs in clear text.
 - NUTBITS_MINT_URL is only used when NUTBITS_MINT_URLS is empty. Once multi-mint is set, the single-mint field is ignored entirely.
-- All NWC connections are dedicated by default — own isolated balance starting at 0 sats. The user funds them explicitly. Shared balance (full wallet access) requires explicit opt-in and is only for the operator's own trusted apps.
+- All NWC connections are dedicated by default - own isolated balance starting at 0 sats. The user funds them explicitly. Shared balance (full wallet access) requires explicit opt-in and is only for the operator's own trusted apps.
 - Deeplink connections are ALWAYS dedicated. External apps cannot request shared access. The `dedicated` flag is hardcoded server-side.
 - The `/connect` endpoint is served by the API server (not the GUI). It works in headless mode without the GUI running. Apps open `GET /connect?appname=X&callback=Y` and the page handles connection creation via `POST /connect`.
 - Fund and withdraw endpoints (`POST /api/v1/connections/:pubkey/fund`, `POST /api/v1/connections/:pubkey/withdraw`) move sats between the main wallet and dedicated connection balances. On revoke, remaining dedicated balance automatically returns to the main wallet.
@@ -51,7 +51,7 @@ License: AGPL-3.0. Author: DoktorShift.
 - [nutbits.js](nutbits.js): Core bridge logic - mint management, NWC protocol, payment processing
 - [api/server.js](api/server.js): Local management API server (Unix socket + optional HTTP) + deeplink `/connect` endpoint
 - [api/handlers/index.js](api/handlers/index.js): REST API endpoints (connections, payments, config, LNURL, logs, backup/restore, fund/withdraw)
-- [api/deeplink-apps.js](api/deeplink-apps.js): Deeplink app registry — known apps with curated permissions, budgets, callback schemes
+- [api/deeplink-apps.js](api/deeplink-apps.js): Deeplink app registry - known apps with curated permissions, budgets, callback schemes
 - [api/deeplink-page.js](api/deeplink-page.js): Self-contained HTML5 deeplink connection page (served by API, no GUI needed)
 - [store/index.js](store/index.js): Storage factory with audit logging wrapper
 - [bin/nutbits.js](bin/nutbits.js): CLI entry point and command dispatcher

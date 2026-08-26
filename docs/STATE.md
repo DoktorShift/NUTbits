@@ -27,6 +27,17 @@ When decrypted, the state is a JSON object:
   "dailySpend": {
     "app_pubkey:2026-03-19": 1500
   },
+  "reservations": {
+    "7": {
+      "id": 7,
+      "pubkey": "app_pubkey_hex",
+      "grossMsat": 101000,
+      "netMsat": 100000,
+      "createdAt": 1710000000000,
+      "held": true,
+      "reason": "mint timed out"
+    }
+  },
   "nostr_state": {
     "nwc_info": {
       "app_pubkey_hex": {
@@ -60,6 +71,7 @@ When decrypted, the state is a JSON object:
 | `nwc_info.*.service_fee_ppm` | Per-connection service fee rate | Falls back to global config |
 | `nwc_info.*.max_daily_sats` | Per-connection daily spending limit | Falls back to global config |
 | `dailySpend` | Per-connection daily spend counters | Resets naturally at midnight |
+| `reservations` | Funds committed to payments in flight (see `ledger.js`) | The commitment is forgotten - a payment interrupted by a crash would free funds that may already have been spent. Present only while a payment is unresolved; normally empty. |
 | `activeMintUrl` | Which mint is currently active | Defaults to first configured mint |
 
 ## Encryption Format
@@ -109,7 +121,7 @@ console.log(JSON.stringify(JSON.parse(d.update(enc, null, 'utf8') + d.final('utf
 ## Important Notes
 
 - **The `.enc` file IS your money** (unless you have a seed configured, in which case funds are recoverable)
-- **Never run two NUTbits instances** with the same state file; double-spend risk
+- **Never run two NUTbits instances** against the same state, on any backend; double-spend risk. Since v0.8.1 a second instance on the same host is refused at boot (a `.lock` PID file beside the state). That guard is same-host only - two machines sharing one MySQL database are still unsafe.
 - **The `.tmp` file** is a write-in-progress artifact. If it exists after a crash, `.enc` is still valid. Delete `.tmp` safely.
 - **Changing your passphrase:** stop NUTbits, update `NUTBITS_STATE_PASSPHRASE` in `.env`, restart. The file is re-encrypted on next save.
 
@@ -119,6 +131,6 @@ console.log(JSON.stringify(JSON.parse(d.update(enc, null, 'utf8') + d.final('utf
 |----------|---------------|
 | Personal use, single user | `file` - simple, portable, no dependencies |
 | LNbits with concurrent payments | `sqlite` - atomic proof operations |
-| Multi-server production | `mysql` - shared remote database |
+| State must live off-host | `mysql` - shared remote database, still one instance |
 
 See [DATABASE.md](DATABASE.md) for setup and migration instructions.

@@ -1,12 +1,12 @@
 /**
- * App Catalog — wizard apps for the GUI connection flow.
+ * App Catalog - wizard apps for the GUI connection flow.
  *
  * User picks an app from the catalog → NUTbits creates an NWC
  * string with pre-configured permissions and budget → user pastes
  * it into the app. Dedicated balance by default (user can opt
  * into shared balance for trusted apps).
  *
- * Deeplink apps are NOT here — they live in api/deeplink-apps.js
+ * Deeplink apps are NOT here - they live in api/deeplink-apps.js
  * (part of the NUTbits core, not the GUI).
  *
  * Icons:
@@ -65,7 +65,7 @@ export function appIconUrl(id) {
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 //
-//  WIZARD APPS — manual connection flow
+//  WIZARD APPS - manual connection flow
 //
 //  The user creates an NWC string inside NUTbits GUI, then copies
 //  it into the app. Dedicated balance by default (user can opt
@@ -94,7 +94,7 @@ export var wizardApps = [
   {
     id: 'damus',
     name: 'Damus',
-    desc: 'Nostr client for iOS — zaps, DMs, and social',
+    desc: 'Nostr client for iOS - zaps, DMs, and social',
     category: 'social',
     permissions: SOCIAL,
     budget: BUDGET_LOW,
@@ -110,7 +110,7 @@ export var wizardApps = [
   {
     id: 'amethyst',
     name: 'Amethyst',
-    desc: 'Nostr client for Android — zaps, feeds, and communities',
+    desc: 'Nostr client for Android - zaps, feeds, and communities',
     category: 'social',
     permissions: SOCIAL,
     budget: BUDGET_LOW,
@@ -126,7 +126,7 @@ export var wizardApps = [
   {
     id: 'primal',
     name: 'Primal',
-    desc: 'Nostr client with built-in wallet — iOS, Android, Web',
+    desc: 'Nostr client with built-in wallet - iOS, Android, Web',
     category: 'social',
     permissions: SOCIAL,
     budget: BUDGET_LOW,
@@ -211,7 +211,7 @@ export var wizardApps = [
   {
     id: 'alby-go',
     name: 'Alby Go',
-    desc: 'Mobile NWC wallet — pay and receive anywhere',
+    desc: 'Mobile NWC wallet - pay and receive anywhere',
     category: 'wallet',
     permissions: FULL,
     budget: BUDGET_HIGH,
@@ -282,7 +282,7 @@ export var wizardApps = [
   {
     id: 'wavlake',
     name: 'Wavlake',
-    desc: 'Music streaming with Lightning — boost artists',
+    desc: 'Music streaming with Lightning - boost artists',
     category: 'media',
     permissions: SPEND_ONLY,
     budget: BUDGET_LOW,
@@ -334,7 +334,7 @@ export var wizardApps = [
   {
     id: 'wavespace',
     name: 'wavecard by wave.space',
-    desc: 'Bitcoin VISA debit card — spend sats at 150M+ merchants',
+    desc: 'Bitcoin VISA debit card - spend sats at 150M+ merchants',
     category: 'merchant',
     permissions: SPEND_ONLY,
     budget: BUDGET_HIGH,
@@ -367,7 +367,7 @@ export var wizardApps = [
 
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-//  Helpers — used by GUI wizard
+//  Helpers - used by GUI wizard
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 /** Get wizard apps filtered by category. */

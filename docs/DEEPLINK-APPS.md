@@ -1,7 +1,7 @@
 # Deeplink Apps
 
 > **Audience:** Developers who want to **add their app** to the NUTbits deeplink registry.
-> This is a step-by-step guide for submitting a PR — what files to touch, what fields to set, where to put your icon.
+> This is a step-by-step guide for submitting a PR - what files to touch, what fields to set, where to put your icon.
 >
 > Looking for the **full protocol spec** (how deeplinks work, the dedicated balance model, callback handling)? See [NWC-DEEPLINK-INTEGRATION.md](./NWC-DEEPLINK-INTEGRATION.md).
 
@@ -29,19 +29,19 @@ NUTbits supports two ways for apps to connect:
 
 The user creates an NWC string inside NUTbits and pastes it into the app.
 
-- **Dedicated balance by default** (own balance, starts at 0) — user can opt into shared
+- **Dedicated balance by default** (own balance, starts at 0) - user can opt into shared
 - The user chooses the balance type during connection setup
 - App entries live in `wizardApps` in `gui/src/data/appCatalog.js`
-- No work needed from the app developer — it's a NUTbits-side convenience
+- No work needed from the app developer - it's a NUTbits-side convenience
 
 ### Deeplink (automatic)
 
-The app opens a NUTbits URL, a dedicated connection is created automatically, and the NWC string goes back via callback. The user stays in your app — no manual switching needed.
+The app opens a NUTbits URL, a dedicated connection is created automatically, and the NWC string goes back via callback. The user stays in your app - no manual switching needed.
 
-- **Always dedicated** — own isolated balance, starts at 0, no opt-out
+- **Always dedicated** - own isolated balance, starts at 0, no opt-out
 - The app developer builds the deeplink flow on their side
 - App entries live in `deeplinkApps` in `api/deeplink-apps.js`
-- Each app gets its own trace — permissions, budget, callback scheme
+- Each app gets its own trace - permissions, budget, callback scheme
 
 **This guide is for the deeplink flow.**
 
@@ -121,7 +121,7 @@ The filename **must match** your `id` field.
 |----------|-------------|
 | Format | PNG, transparent background preferred |
 | Size | 256x256 px (minimum 128x128) |
-| Shape | Square — the UI renders it in a circle |
+| Shape | Square - the UI renders it in a circle |
 | File size | Under 50 KB |
 
 If no icon is provided, the UI falls back to the first letter of your app name.
@@ -144,7 +144,7 @@ Use the existing `buho-jump` entry as reference.
 3. If matched: permissions and budget are applied from the catalog (verified app)
 4. If not matched: default permissions are used
 5. NUTbits creates a **dedicated** NWC connection (balance: 0 sats)
-6. Redirects to your callback with the NWC string — the user stays in your app
+6. Redirects to your callback with the NWC string - the user stays in your app
 7. The user funds the connection through NUTbits when ready
 
 ---

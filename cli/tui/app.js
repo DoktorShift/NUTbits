@@ -156,7 +156,7 @@ function createKeyReader(handler) {
         while (escBuffer.length > 0) {
             if (escBuffer[0] === '\x1b') {
                 if (escBuffer.length === 1) {
-                    // Bare ESC so far — wait for more or emit standalone ESC
+                    // Bare ESC so far - wait for more or emit standalone ESC
                     escTimer = setTimeout(() => {
                         handler('\x1b');
                         escBuffer = '';
@@ -171,7 +171,7 @@ function createKeyReader(handler) {
                         if (ch >= 0x40 && ch <= 0x7E) { end = i; break; }
                     }
                     if (end === -1) {
-                        // Incomplete CSI — wait for terminator
+                        // Incomplete CSI - wait for terminator
                         escTimer = setTimeout(() => {
                             escBuffer = '';
                         }, 50);

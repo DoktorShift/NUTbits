@@ -1,7 +1,7 @@
 /**
- * Deeplink App Registry — apps that connect to NUTbits via deep link URL.
+ * Deeplink App Registry - apps that connect to NUTbits via deep link URL.
  *
- * Each deeplink connection is DEDICATED — own balance starting at 0,
+ * Each deeplink connection is DEDICATED - own balance starting at 0,
  * funded by the user. The app developer implements the deeplink on
  * their side, NUTbits handles the rest.
  *
@@ -9,7 +9,7 @@
  *   1. Implement the deeplink flow (see docs/NWC-DEEPLINK-INTEGRATION.md)
  *   2. Add an entry to the array below
  *   3. Drop your icon at gui/public/app-icons/{id}.png (256x256 PNG)
- *   4. Submit a PR — see docs/DEEPLINK-APPS.md for the full guide
+ *   4. Submit a PR - see docs/DEEPLINK-APPS.md for the full guide
  *
  * Required fields:
  *   id             - unique, lowercase, kebab-case
@@ -26,7 +26,7 @@
  * Icon: drop {id}.png in gui/public/app-icons/
  */
 
-// ── Permission presets (same as appCatalog — keep in sync) ──────────
+// ── Permission presets (same as appCatalog - keep in sync) ──────────
 
 var ALL_PERMISSIONS = [
   'pay_invoice', 'make_invoice', 'get_balance',
@@ -79,20 +79,20 @@ export var deeplinkApps = [
  */
 export function validateCallback(callbackUri, appMatch) {
   if (!callbackUri) return { valid: true }
-  // Known app — callback must match registered scheme(s)
+  // Known app - callback must match registered scheme(s)
   if (appMatch?.callbackScheme) {
     var schemes = Array.isArray(appMatch.callbackScheme) ? appMatch.callbackScheme : [appMatch.callbackScheme]
     if (schemes.some(s => callbackUri.startsWith(s))) return { valid: true }
     return { valid: false, reason: `Callback must use one of: ${schemes.join(', ')}` }
   }
-  // Unknown app — block http(s) to prevent open redirect to arbitrary web servers
+  // Unknown app - block http(s) to prevent open redirect to arbitrary web servers
   try {
     var url = new URL(callbackUri)
     if (url.protocol === 'http:' || url.protocol === 'https:') {
       return { valid: false, reason: 'HTTP callbacks not allowed for unregistered apps' }
     }
   } catch (e) {
-    // Not a parseable URL — likely an app scheme like myapp://path, allow it
+    // Not a parseable URL - likely an app scheme like myapp://path, allow it
   }
   return { valid: true }
 }

@@ -9,7 +9,7 @@ const props = defineProps({
 const NUT_INFO = {
   '00': {
     name: 'Cryptography',
-    desc: 'The basic building blocks — how the mint and your wallet create and verify ecash tokens using blind signatures.',
+    desc: 'The basic building blocks - how the mint and your wallet create and verify ecash tokens using blind signatures.',
   },
   '01': {
     name: 'Mint Public Keys',
@@ -21,7 +21,7 @@ const NUT_INFO = {
   },
   '03': {
     name: 'Swap',
-    desc: 'Exchange tokens for new ones — used to split denominations, consolidate tokens, or refresh for better privacy.',
+    desc: 'Exchange tokens for new ones - used to split denominations, consolidate tokens, or refresh for better privacy.',
   },
   '04': {
     name: 'Mint Tokens',
@@ -33,7 +33,7 @@ const NUT_INFO = {
   },
   '06': {
     name: 'Mint Info',
-    desc: 'Public information about the mint — its name, version, supported features, contact info, and message of the day.',
+    desc: 'Public information about the mint - its name, version, supported features, contact info, and message of the day.',
   },
   '07': {
     name: 'Proof State Check',
@@ -49,7 +49,7 @@ const NUT_INFO = {
   },
   '12': {
     name: 'DLEQ Proofs',
-    desc: 'Cryptographic proof that the mint signed your tokens correctly — without revealing which tokens are yours. Adds a trust-but-verify layer.',
+    desc: 'Cryptographic proof that the mint signed your tokens correctly - without revealing which tokens are yours. Adds a trust-but-verify layer.',
   },
   '13': {
     name: 'Deterministic Secrets',
@@ -61,7 +61,7 @@ const NUT_INFO = {
   },
   '17': {
     name: 'WebSocket Subscriptions',
-    desc: 'Real-time updates from the mint over a persistent connection — know instantly when a payment settles or a token state changes.',
+    desc: 'Real-time updates from the mint over a persistent connection - know instantly when a payment settles or a token state changes.',
   },
   '20': {
     name: 'Signature on Mint',
