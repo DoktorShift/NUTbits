@@ -1279,6 +1279,13 @@ export function registerHandlers(router, ctx) {
         // an HTTP error: no client inspects `success`, so returning 200 renders
         // a failed payment as a successful one.
         if (!result.success) {
+            // `settled: null` is not a failure - it is an unknown outcome, and
+            // the funds stay committed until someone checks the mint. Saying
+            // "failed" there would be a lie in the one case that matters.
+            if (result.settled === null || result.settled === undefined) {
+                throw apiError(502, `payment outcome unknown: ${result.error || 'no response from mint'}. `
+                    + `The sats stay committed until you check the mint - see GET /api/v1/ledger`);
+            }
             throw apiError(502, `payment failed: ${result.error || 'unknown error'}`);
         }
 

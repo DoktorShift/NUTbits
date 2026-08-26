@@ -96,7 +96,16 @@ export async function run(client, args) {
         sp.stop(`${c.fail} ${c.red}${c.bold}Payment failed${c.reset}`);
         print('');
         print(`  ${c.red}Reason:${c.reset} ${c.muted}${e.message}${c.reset}`);
-        print(`  ${c.dim}Your balance was not affected.${c.reset}`);
+        // Do not assert the balance is untouched - an unknown outcome keeps the
+        // sats committed on purpose. Ask, rather than guess.
+        var held = 0;
+        try { held = (await client.get('/api/v1/ledger')).held_count || 0; } catch (e2) { /* skip */ }
+        if (held > 0) {
+            print(`  ${c.yellow}${held} payment${held === 1 ? '' : 's'} awaiting reconciliation - those sats stay committed.${c.reset}`);
+            print(`  ${c.dim}Check the mint, then resolve them via the API.${c.reset}`);
+        } else {
+            print(`  ${c.dim}Your balance was not affected.${c.reset}`);
+        }
         print('');
     }
 }
