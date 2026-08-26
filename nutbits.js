@@ -20,6 +20,8 @@ import { createStore } from './store/index.js';
 import { encryptState as encryptStateForRecovery } from './store/crypto-utils.js';
 import { isRestorableNwcConnection } from './store/connection-utils.js';
 import { startApiServer } from './api/server.js';
+import { createLedger } from './ledger.js';
+import { createKeyedMutex } from './lib/mutex.js';
 import bolt11Lib from 'bolt11';
 import crypto from 'crypto';
 import fs from 'fs';
@@ -334,17 +336,28 @@ var createWalletForMint = (mintUrl) => {
 
 // ── Store + Payment Lock ──────────────────────────────────────────────────
 
-var store = null; // initialized at startup
+var store = null;  // initialized at startup
+var ledger = null; // initialized at startup, immediately after the store
 
-var paymentLocks = new Map();
-var withPaymentLock = async (mintUrl, fn) => {
-    var prev = paymentLocks.get(mintUrl) || Promise.resolve();
-    var release;
-    paymentLocks.set(mintUrl, new Promise(r => { release = r; }));
-    await prev;
-    try { return await fn(); }
-    finally { release(); }
-};
+// Serializes proof selection per mint, so two melts can never pick the same
+// proofs. This protects the PROOF POOL. It says nothing about which connection
+// is allowed to spend - that is the ledger's job, and the ledger lock is always
+// taken and released outside this one.
+var withPaymentLock = createKeyedMutex();
+
+// Serializes minting per quote. checkAndMintTokens is reachable from four
+// independent callers for the same quote (the poll loop, the NUT-17 socket,
+// NWC lookup_invoice, and POST /receive/check), and it both adds proofs and
+// credits an allocation - so two of them racing could credit twice.
+var withQuoteLock = createKeyedMutex();
+
+// Fields a caller may set on a connection at creation time. Anything not
+// listed here is owned by createNWCconnection itself (keys, NWC string,
+// tx history) or by the ledger (dedicated_balance_msat after creation).
+var CONNECTION_PROFILE_FIELDS = [
+    'label', 'created_at', 'dedicated', 'dedicated_balance_msat',
+    'max_daily_sats', 'max_payment_sats', 'service_fee_ppm', 'service_fee_base',
+];
 
 // ── NUTbits Core ───────────────────────────────────────────────────────────
 
@@ -500,7 +513,11 @@ var nutbits = {
 
     // Check if a mint quote has been paid, and mint tokens if so (NUT-4)
     // Uses the originating mint's wallet (not necessarily the active one)
-    checkAndMintTokens: async (quote, app_pubkey, maxRetries = 3) => {
+    // Serialized per quote: four independent callers can race on the same
+    // quote (the poll loop, the NUT-17 socket, NWC lookup_invoice, and
+    // POST /receive/check), and this both adds proofs and credits an
+    // allocation. Without the lock two of them could credit the same payment.
+    checkAndMintTokens: async (quote, app_pubkey, maxRetries = 3) => withQuoteLock(quote?.quote || 'unknown-quote', async () => {
         var quoteMintUrl = quote._mintUrl || mintManager.activeMintUrl;
         var quoteWallet = getWalletForMint(quoteMintUrl);
         for (var attempt = 0; attempt < maxRetries; attempt++) {
@@ -529,15 +546,13 @@ var nutbits = {
                             );
                         }
 
-                        // Dedicated connections credit incoming payments to their own balance
+                        // Dedicated connections credit incoming payments to their
+                        // own allocation. Credit the ecash we ACTUALLY received,
+                        // not the amount the invoice claimed: the pool grew by
+                        // exactly this much, so the allocation must too, and the
+                        // invariant stays exact by construction.
                         if (connState.dedicated) {
-                            var receivedMsat = txEntry ? txEntry.amount : (sumProofs(proofs) * 1000);
-                            connState.dedicated_balance_msat = (connState.dedicated_balance_msat || 0) + receivedMsat;
-                            connState.balance = connState.dedicated_balance_msat;
-                            await store.updateConnection(app_pubkey, {
-                                dedicated_balance_msat: connState.dedicated_balance_msat,
-                                balance: connState.dedicated_balance_msat,
-                            });
+                            await ledger.credit(app_pubkey, sumProofs(proofs) * 1000);
                         } else {
                             var bal = await nutbits.getBalanceMsat();
                             connState.balance = bal;
@@ -554,7 +569,7 @@ var nutbits = {
         }
         log.error('checkAndMintTokens: ALL RETRIES EXHAUSTED', { quote: quote.quote, mint: quoteMintUrl });
         return false;
-    },
+    }),
 
     // Poll for invoice payment (NUT-4) - iterative to avoid stack overflow
     pollInvoice: async (quote, app_pubkey) => {
@@ -697,17 +712,37 @@ var nutbits = {
                     log.info('payment succeeded', { preimage: meltResult.quote.payment_preimage, paid: amountSats, mint: payMintUrl });
                     return {
                         success: true,
+                        settled: true,
                         preimage: meltResult.quote.payment_preimage,
                         fees_paid: (totalNeeded - amountSats - sumProofs(meltResult.change || [])) * 1000,
                     };
-                } else {
-                    await restoreProofs(send);
-                    return { success: false, error: 'mint reported payment not paid' };
                 }
+
+                // `settled` tells the ledger whether the money moved:
+                //   true  - it did          false - it definitely did not
+                //   null  - we do not know, so the funds stay committed
+                // Only UNPAID is a definite no. PENDING and anything else mean
+                // the melt may still be in progress at the mint.
+                var definitelyUnpaid = meltResult.quote.state === 'UNPAID';
+                await restoreProofs(send);
+                if (!definitelyUnpaid) {
+                    log.error('melt outcome unknown - mint reported neither PAID nor UNPAID', {
+                        state: meltResult.quote.state, mint: payMintUrl,
+                    });
+                }
+                return {
+                    success: false,
+                    settled: definitelyUnpaid ? false : null,
+                    error: `mint reported quote state: ${meltResult.quote.state}`,
+                };
             } catch (e) {
+                // A throw here is ambiguous by nature: the melt may have reached
+                // the mint before the connection failed. Proofs are restored as
+                // before - see the note on ambiguous melts in ledger.js, which
+                // keeps an equal amount committed to offset a wrong restore.
                 log.error('melt failed, restoring proofs', { error: e.message, stack: e.stack, name: e.name, status: e.status, code: e.code });
                 await restoreProofs(send);
-                return { success: false, error: e.message };
+                return { success: false, settled: null, error: e.message };
             }
         });
     },
@@ -715,7 +750,14 @@ var nutbits = {
 
     // ── NWC Connection ─────────────────────────────────────────────────────
 
-    createNWCconnection: async (mymint, permissions = ['pay_invoice', 'get_balance', 'make_invoice', 'lookup_invoice', 'list_transactions', 'get_info'], myrelays = config.relays, app_pubkey, waitForRelayReady = true, lud16 = null) => {
+    // `profile` carries everything the caller wants the connection to be born
+    // with. It is applied BEFORE the record is persisted and before any relay
+    // subscription starts, and the new pubkey is returned rather than inferred.
+    // Both matter: setting `dedicated` afterwards left a window in which a live
+    // connection had full shared-wallet access, and callers that diffed the key
+    // map to find "the new one" could attribute the wrong connection when two
+    // creations overlapped.
+    createNWCconnection: async (mymint, permissions = ['pay_invoice', 'get_balance', 'make_invoice', 'lookup_invoice', 'list_transactions', 'get_info'], myrelays = config.relays, app_pubkey, waitForRelayReady = true, profile = null) => {
         mymint = validateMintUrl(mymint);
 
         var getRecipientFromNostrEvent = event => {
@@ -773,13 +815,17 @@ var nutbits = {
         };
 
         // ── Daily spend tracking (persisted to store) ────────────────
-        var trackSpend = async amountSats => {
+        // Keyed on the pubkey the event was addressed to, never the closure's.
+        // They normally match because the relay subscription filters on '#p',
+        // but nothing re-checks that, and charging the wrong connection's daily
+        // limit would be silent.
+        var trackSpend = async (pubkey, amountSats) => {
             var today = new Date().toISOString().slice(0, 10);
-            await store.addDailySpend(app_pubkey, today, amountSats);
+            await store.addDailySpend(pubkey, today, amountSats);
         };
-        var getDailySpend = async () => {
+        var getDailySpend = async pubkey => {
             var today = new Date().toISOString().slice(0, 10);
-            return await store.getDailySpend(app_pubkey, today);
+            return await store.getDailySpend(pubkey, today);
         };
 
         // ── Handle NWC Events ──────────────────────────────────────────
@@ -864,20 +910,13 @@ var nutbits = {
 
                 // ── get_balance ────────────────────────────────────────
                 if (command.method === 'get_balance') {
-                    var bal;
-                    if (state.dedicated) {
-                        // Dedicated connections have their own isolated balance
-                        bal = state.dedicated_balance_msat || 0;
-                    } else {
-                        // Non-dedicated connections see global balance minus dedicated allocations
-                        var globalBal = await nutbits.getBalanceMsat();
-                        var allocatedMsat = 0;
-                        for (var [, connInfo] of Object.entries(nutbits.state.nostr_state.nwc_info)) {
-                            if (connInfo.dedicated && !connInfo.revoked) allocatedMsat += (connInfo.dedicated_balance_msat || 0);
-                        }
-                        bal = Math.max(0, globalBal - allocatedMsat);
-                    }
-                    nutbits.state.nostr_state.nwc_info[evtAppPubkey].balance = bal;
+                    // One number, one source. A dedicated connection sees its own
+                    // allocation; a shared one sees the pool minus every
+                    // allocation. Both have in-flight payments subtracted, so a
+                    // client is never told it holds money it has already
+                    // committed. This is the same figure pay_invoice reserves
+                    // against, which is what keeps the two from disagreeing.
+                    var bal = await ledger.balanceFor(evtAppPubkey);
                     return await sendNWCResponse(state,
                         nwcResult(command.method, { balance: bal }),
                         event.pubkey, event.id, evtAppPubkey);
@@ -891,7 +930,16 @@ var nutbits = {
                             nwcError(command.method, 'OTHER', 'amount must be in millisats and end in 000'),
                             event.pubkey, event.id, evtAppPubkey);
                     }
-                    var amountSats = Math.floor(params.amount / 1000);
+                    // Normalise before storing: params.amount is client-supplied
+                    // and was previously written into tx_history verbatim, so a
+                    // string amount corrupted every later arithmetic on it.
+                    var amountMsat = Number(params.amount);
+                    if (!Number.isSafeInteger(amountMsat)) {
+                        return await sendNWCResponse(state,
+                            nwcError(command.method, 'OTHER', 'amount must be a whole number of millisats'),
+                            event.pubkey, event.id, evtAppPubkey);
+                    }
+                    var amountSats = Math.floor(amountMsat / 1000);
                     if (amountSats <= 0 || amountSats > 2_100_000_000_000_000) {
                         return await sendNWCResponse(state,
                             nwcError(command.method, 'OTHER', 'amount out of range'),
@@ -903,7 +951,7 @@ var nutbits = {
                     state.tx_history[pmthash] = {
                         quote,
                         quoteMintUrl: quote._mintUrl || mintManager.activeMintUrl,
-                        amount: params.amount,
+                        amount: amountMsat,
                         invoice: quote.request,
                         type: 'incoming',
                         description: params.description || '',
@@ -1043,7 +1091,7 @@ var nutbits = {
                     var effectiveDailyLimit = config.dailyLimitSats || 0;
                     var connDailyLimit = state.max_daily_sats || 0;
                     if (connDailyLimit && (!effectiveDailyLimit || connDailyLimit < effectiveDailyLimit)) effectiveDailyLimit = connDailyLimit;
-                    if (effectiveDailyLimit && ((await getDailySpend()) + invoice_amt) > effectiveDailyLimit) {
+                    if (effectiveDailyLimit && ((await getDailySpend(evtAppPubkey)) + invoice_amt) > effectiveDailyLimit) {
                         return await sendNWCResponse(state,
                             nwcError(command.method, 'QUOTA_EXCEEDED', `exceeds daily limit of ${effectiveDailyLimit} sats`),
                             event.pubkey, event.id, evtAppPubkey);
@@ -1053,51 +1101,42 @@ var nutbits = {
                     var serviceFee = calcServiceFee(invoice_amt, state);
                     var totalNeededWithFee = invoice_amt + serviceFee;
 
-                    // Fee reserve check (includes service fee)
-                    if (state.dedicated) {
-                        // Dedicated connections spend from their own isolated balance
-                        var dedicatedBal = state.dedicated_balance_msat || 0;
-                        var maxSpendable = Math.floor((1 - config.feeReservePct) * dedicatedBal);
-                        if (maxSpendable - (totalNeededWithFee * 1000) < 0) {
-                            var err_msg = `insufficient balance (${Math.floor(dedicatedBal / 1000)} sats available, ${totalNeededWithFee} sats needed${serviceFee ? ` incl. ${serviceFee} service fee` : ''})`;
-                            state.tx_history[pmthash].err_msg = err_msg;
-                            await store.updateTx(evtAppPubkey, pmthash, { err_msg });
-                            return await sendNWCResponse(state,
-                                nwcError(command.method, 'INSUFFICIENT_BALANCE', err_msg),
-                                event.pubkey, event.id, evtAppPubkey);
-                        }
-                        // Safety: also verify global proof pool can cover it
-                        var globalBal = await nutbits.getBalanceMsat();
-                        if (Math.floor((1 - config.feeReservePct) * globalBal) - (totalNeededWithFee * 1000) < 0) {
-                            var err_msg = 'wallet proofs temporarily insufficient — try again shortly';
-                            state.tx_history[pmthash].err_msg = err_msg;
-                            await store.updateTx(evtAppPubkey, pmthash, { err_msg });
-                            return await sendNWCResponse(state,
-                                nwcError(command.method, 'INSUFFICIENT_BALANCE', err_msg),
-                                event.pubkey, event.id, evtAppPubkey);
-                        }
-                    } else {
-                        // Non-dedicated connections: spend from global balance minus dedicated allocations
-                        var globalBalMsat = await nutbits.getBalanceMsat();
-                        var totalAllocatedMsat = 0;
-                        for (var [, connInfo] of Object.entries(nutbits.state.nostr_state.nwc_info)) {
-                            if (connInfo.dedicated && !connInfo.revoked) totalAllocatedMsat += (connInfo.dedicated_balance_msat || 0);
-                        }
-                        var availableMsat = globalBalMsat - totalAllocatedMsat;
-                        var maxSpendable = Math.floor((1 - config.feeReservePct) * availableMsat);
-                        if (maxSpendable - (totalNeededWithFee * 1000) < 0) {
-                            var availableSats = Math.max(0, Math.floor(availableMsat / 1000));
-                            var err_msg = `insufficient balance (${availableSats} sats available, ${totalNeededWithFee} sats needed${serviceFee ? ` incl. ${serviceFee} service fee` : ''})`;
-                            state.tx_history[pmthash].err_msg = err_msg;
-                            await store.updateTx(evtAppPubkey, pmthash, { err_msg });
-                            return await sendNWCResponse(state,
-                                nwcError(command.method, 'INSUFFICIENT_BALANCE', err_msg),
-                                event.pubkey, event.id, evtAppPubkey);
-                        }
-                    }
+                    var serviceFeeMsat = serviceFee * 1000;
 
-                    // Pay via cashu-ts
-                    var result = await nutbits.payInvoice(invoice, evtAppPubkey);
+                    // Commit the funds BEFORE paying, and settle against what was
+                    // actually spent once the mint has answered. Reserving up
+                    // front is what stops two payments from both passing a check
+                    // and both going out; the ledger also decides whether this
+                    // connection spends from its own allocation or the shared
+                    // pot, applies the fee reserve, and refuses anything already
+                    // committed to a payment still in flight.
+                    var result;
+                    try {
+                        result = await ledger.withReservation(evtAppPubkey, totalNeededWithFee * 1000, async () => {
+                            var paid = await nutbits.payInvoice(invoice, evtAppPubkey);
+                            return {
+                                settled: paid.success ? true : paid.settled,
+                                spentMsat: paid.success
+                                    ? (invoice_amt * 1000) + (paid.fees_paid || 0) + serviceFeeMsat
+                                    : 0,
+                                value: paid,
+                            };
+                        });
+                    } catch (e) {
+                        if (e.code !== 'INSUFFICIENT_BALANCE') throw e;
+                        // Same wording as before, composed from the ledger's
+                        // structured fields. 'pool' means the proofs are not
+                        // there right now, which is worth telling apart from an
+                        // allocation that is genuinely spent.
+                        var err_msg = e.scope === 'pool' && state.dedicated
+                            ? 'wallet proofs temporarily insufficient — try again shortly'
+                            : `insufficient balance (${Math.floor(e.availableMsat / 1000)} sats available, ${totalNeededWithFee} sats needed${serviceFee ? ` incl. ${serviceFee} service fee` : ''})`;
+                        state.tx_history[pmthash].err_msg = err_msg;
+                        await store.updateTx(evtAppPubkey, pmthash, { err_msg });
+                        return await sendNWCResponse(state,
+                            nwcError(command.method, 'INSUFFICIENT_BALANCE', err_msg),
+                            event.pubkey, event.id, evtAppPubkey);
+                    }
 
                     if (!result.success) {
                         state.tx_history[pmthash].err_msg = result.error;
@@ -1110,7 +1149,6 @@ var nutbits = {
                     // fees_paid = Lightning routing fees ONLY (from the mint)
                     // service_fee = our operator fee, separate - never mixed
                     var routingFees = result.fees_paid || 0;
-                    var serviceFeeMsat = serviceFee * 1000;
 
                     state.tx_history[pmthash].preimage = result.preimage;
                     state.tx_history[pmthash].settled_at = Math.floor(Date.now() / 1000);
@@ -1118,16 +1156,10 @@ var nutbits = {
                     state.tx_history[pmthash].fees_paid = routingFees;
                     state.tx_history[pmthash].service_fee = serviceFeeMsat;
 
-                    // Update balance — dedicated connections deduct from their own pool
-                    if (state.dedicated) {
-                        var totalSpentMsat = (invoice_amt * 1000) + routingFees + serviceFeeMsat;
-                        state.dedicated_balance_msat = Math.max(0, (state.dedicated_balance_msat || 0) - totalSpentMsat);
-                        state.balance = state.dedicated_balance_msat;
-                        await store.updateConnection(evtAppPubkey, {
-                            dedicated_balance_msat: state.dedicated_balance_msat,
-                            balance: state.dedicated_balance_msat,
-                        });
-                    } else {
+                    // A dedicated connection's allocation was already debited by
+                    // the ledger when the reservation settled. Shared connections
+                    // hold no allocation, so only their display cache is refreshed.
+                    if (!state.dedicated) {
                         var bal = await nutbits.getBalanceMsat();
                         state.balance = bal;
                         await store.updateConnection(evtAppPubkey, { balance: bal });
@@ -1140,7 +1172,7 @@ var nutbits = {
                         fees_paid: routingFees,
                         service_fee: serviceFeeMsat,
                     });
-                    await trackSpend(invoice_amt);
+                    await trackSpend(evtAppPubkey, invoice_amt);
 
                     if (serviceFee > 0) {
                         log.info('service fee collected', { sats: serviceFee, payment_hash: pmthash });
@@ -1254,10 +1286,11 @@ var nutbits = {
             var user_secret = bytesToHex(generateSecretKey());
             var user_pubkey = getPublicKey(hexToBytes(user_secret));
             var relayParams = myrelays.map(r => `relay=${encodeURIComponent(r)}`).join('&');
+            var lud16 = profile?.lud16 || null;
             var nwc_string = `nostr+walletconnect://${app_pubkey_new}?${relayParams}&secret=${user_secret}`;
             if (lud16) nwc_string += `&lud16=${encodeURIComponent(lud16)}`;
 
-            nutbits.state.nostr_state.nwc_info[app_pubkey_new] = {
+            var record = {
                 permissions,
                 mymint,
                 nwc_string,
@@ -1268,10 +1301,17 @@ var nutbits = {
                 relay: myrelays[0],
                 balance: 0,
                 tx_history: {},
-                lud16: lud16 || null,
+                lud16,
             };
+            // Whitelisted, so a caller can never overwrite the keys or the
+            // NWC string by passing them through as profile fields.
+            for (var field of CONNECTION_PROFILE_FIELDS) {
+                if (profile && profile[field] !== undefined) record[field] = profile[field];
+            }
+
+            nutbits.state.nostr_state.nwc_info[app_pubkey_new] = record;
             app_pubkey = app_pubkey_new;
-            await store.setConnection(app_pubkey, nutbits.state.nostr_state.nwc_info[app_pubkey]);
+            await store.setConnection(app_pubkey, record);
         }
 
         // Start relay connection in the background so slow or unreachable
@@ -1294,7 +1334,10 @@ var nutbits = {
         if (connected) log.info('NWC connection ready');
         else log.warn('no relays connected - retrying in background');
 
-        return nutbits.state.nostr_state.nwc_info[app_pubkey]?.nwc_string;
+        return {
+            app_pubkey,
+            nwc_string: nutbits.state.nostr_state.nwc_info[app_pubkey]?.nwc_string,
+        };
     },
 };
 
@@ -1548,6 +1591,16 @@ var bootWait = ms => new Promise(r => setTimeout(r, ms));
     // ── Storage ───────────────────────────────────────────────────
     try {
         store = await createStore(config, log);
+        // The ledger owns every allocation write and must exist before any
+        // connection can go live. Its accessors are lazy, so it is safe to
+        // build here, before the wallet and the connection cache are loaded.
+        ledger = createLedger({
+            store,
+            config,
+            log,
+            getConnections: () => nutbits.state.nostr_state.nwc_info,
+            listMints: () => mintManager.orderedMints,
+        });
         bootLine(`${c.green}●${c.reset}`, 'Storage', `${config.stateBackend}`);
     } catch (e) {
         bootLine(`${c.red}✗${c.reset}`, 'Storage', `failed: ${e.message}`);
@@ -1611,7 +1664,11 @@ var bootWait = ms => new Promise(r => setTimeout(r, ms));
         // Do not block boot on first relay readiness.
         // A slow or unreachable relay should not prevent the API and GUI
         // from starting on a VPS or under systemd.
-        nwcString = await nutbits.createNWCconnection(mintManager.activeMintUrl, undefined, config.relays, undefined, false);
+        // A first-run connection is dedicated like every other, and starts empty.
+        nwcString = (await nutbits.createNWCconnection(
+            mintManager.activeMintUrl, undefined, config.relays, undefined, false,
+            { dedicated: true, dedicated_balance_msat: 0, created_at: Math.floor(Date.now() / 1000) }
+        )).nwc_string;
         connSp.stop(`${c.green}●${c.reset}`, `1 created (see NWC string below)`);
     }
 
@@ -1669,6 +1726,7 @@ var bootWait = ms => new Promise(r => setTimeout(r, ms));
             await startApiServer({
                 nutbits,
                 store,
+                ledger,
                 mintManager,
                 config,
                 log,

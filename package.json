@@ -10,6 +10,7 @@
   },
   "scripts": {
     "setup": "node scripts/nutbits-setup.cjs",
+    "test": "node --test test/*.test.js",
     "start": "node nutbits.js",
     "cli": "node bin/nutbits.js",
     "build:gui": "npm --prefix gui run build",
