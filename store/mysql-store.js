@@ -5,6 +5,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import { deriveKey, deriveKeyLegacy, encryptValue, decryptValue, decryptState, proofId } from './crypto-utils.js';
 import { isPersistableConnection } from './connection-utils.js';
+import { createKeyedMutex } from '../lib/mutex.js';
 
 var SCHEMA_VERSION = 1;
 
@@ -14,6 +15,10 @@ export class MysqlStore {
     #mysqlUrl;
     #passphrase;
     #stateFile; // .enc file path for migration
+    // Per-record locks for the two read-modify-write paths below. Per instance,
+    // so two stores never share a lock; per key, so unrelated records never wait.
+    #connLock = createKeyedMutex(); // keyed on app_pubkey
+    #txLock = createKeyedMutex();   // keyed on app_pubkey + ':' + payment_hash
 
     constructor({ mysqlUrl, passphrase, stateFile }) {
         this.#mysqlUrl = mysqlUrl;
@@ -186,21 +191,27 @@ export class MysqlStore {
     }
 
     async updateConnection(appPubkey, fields) {
-        if (fields.balance !== undefined) {
-            await this.#pool.execute('UPDATE connections SET balance = ? WHERE app_pubkey = ?', [fields.balance, appPubkey]);
-        }
-        var keysNeedingReEncrypt = Object.keys(fields).filter(k => k !== 'balance' && k !== 'tx_history');
-        if (keysNeedingReEncrypt.length > 0) {
-            var [rows] = await this.#pool.execute('SELECT data_enc FROM connections WHERE app_pubkey = ?', [appPubkey]);
-            if (rows[0]) {
-                var data = JSON.parse(decryptValue(this.#key, rows[0].data_enc));
-                Object.assign(data, fields);
-                delete data.balance;
-                delete data.tx_history;
-                await this.#pool.execute('UPDATE connections SET data_enc = ? WHERE app_pubkey = ?',
-                    [encryptValue(this.#key, JSON.stringify(data)), appPubkey]);
+        // Lost update: the blob is read, merged and written back with real
+        // network I/O between SELECT and UPDATE, so two concurrent calls with
+        // different fields both write a blob built from the pre-update read and
+        // the first writer's field is silently dropped. Serialize per pubkey.
+        return this.#connLock(appPubkey, async () => {
+            if (fields.balance !== undefined) {
+                await this.#pool.execute('UPDATE connections SET balance = ? WHERE app_pubkey = ?', [fields.balance, appPubkey]);
             }
-        }
+            var keysNeedingReEncrypt = Object.keys(fields).filter(k => k !== 'balance' && k !== 'tx_history');
+            if (keysNeedingReEncrypt.length > 0) {
+                var [rows] = await this.#pool.execute('SELECT data_enc FROM connections WHERE app_pubkey = ?', [appPubkey]);
+                if (rows[0]) {
+                    var data = JSON.parse(decryptValue(this.#key, rows[0].data_enc));
+                    Object.assign(data, fields);
+                    delete data.balance;
+                    delete data.tx_history;
+                    await this.#pool.execute('UPDATE connections SET data_enc = ? WHERE app_pubkey = ?',
+                        [encryptValue(this.#key, JSON.stringify(data)), appPubkey]);
+                }
+            }
+        });
     }
 
     // ── Transactions ──────────────────────────────────────────────────
@@ -221,10 +232,15 @@ export class MysqlStore {
     }
 
     async updateTx(appPubkey, pmthash, fields) {
-        var tx = await this.getTx(appPubkey, pmthash);
-        if (!tx) return;
-        Object.assign(tx, fields);
-        await this.setTx(appPubkey, pmthash, tx);
+        // Same read-modify-write shape as updateConnection: getTx and setTx are
+        // separate round trips, so concurrent updates to one tx clobber each
+        // other. Serialize per transaction.
+        return this.#txLock(appPubkey + ':' + pmthash, async () => {
+            var tx = await this.getTx(appPubkey, pmthash);
+            if (!tx) return;
+            Object.assign(tx, fields);
+            await this.setTx(appPubkey, pmthash, tx);
+        });
     }
 
     async listTxs(appPubkey, filters = {}) {

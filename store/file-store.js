@@ -78,7 +78,12 @@ export class FileStore {
     // ── Proofs ────────────────────────────────────────────────────────
 
     async getProofs(mintUrl) {
-        return this.#state.mints[mintUrl]?.proofs || [];
+        // Shallow copy, not the live array. Callers hold the result across
+        // awaits (payInvoice holds it over a mint round trip, then passes it as
+        // swapProofs' `remove` set); a concurrent addProofs pushes into the very
+        // array they are holding, so newly minted proofs would be removed as if
+        // they had been spent. The SQL backends already return detached rows.
+        return (this.#state.mints[mintUrl]?.proofs || []).slice();
     }
 
     async setProofs(mintUrl, proofs) {

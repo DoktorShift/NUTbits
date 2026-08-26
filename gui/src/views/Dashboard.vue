@@ -98,6 +98,9 @@ onMounted(() => {
         <span class="text-[10px] text-nutbits-400 uppercase tracking-wider block">Balance</span>
         <span class="text-lg font-bold text-amber-500">{{ balanceStore.formattedTotal }}</span>
         <span class="text-[10px] text-nutbits-400 ml-1">sats</span>
+        <span v-if="balanceStore.allocated_sats > 0" class="text-[10px] text-nutbits-400 tabular-nums leading-tight block">
+          {{ balanceStore.formattedSpendable }} spendable, {{ balanceStore.formattedAllocated }} allocated
+        </span>
       </router-link>
       <router-link to="/connections" class="bg-nutbits-900 border border-nutbits-700 rounded-lg px-3.5 py-2.5 hover:border-nutbits-600 transition-colors">
         <span class="text-[10px] text-nutbits-400 uppercase tracking-wider block">Connections</span>

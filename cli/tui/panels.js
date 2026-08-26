@@ -167,8 +167,18 @@ export async function balancePanel(client) {
         lines.push(`  ${col(`${c.dim}${url}${c.reset}`, 34)}${col(String(m.proofs), 8)}${col(fmtSats(m.sats), 16)}${status}`);
     }
 
+    // The total is the whole pool. Dedicated connections claim part of it and
+    // payments in flight hold another part - only the remainder is spendable.
+    // Stay silent when both are zero so a plain wallet looks unchanged.
+    var allocated = d.allocated_sats || 0;
+    var reserved = d.reserved_sats || 0;
+    var spendable = d.spendable_sats ?? Math.max(0, (d.total_sats || 0) - allocated - reserved);
+
     lines.push(`  ${c.dim}${'─'.repeat(70)}${c.reset}`);
     lines.push(`  ${'Total'.padEnd(46)}${fmtSats(d.total_sats)}`);
+    if (allocated > 0) lines.push(`  ${c.muted}${'Allocated to connections'.padEnd(46)}${c.reset}${fmtSats(allocated)}`);
+    if (reserved > 0) lines.push(`  ${c.muted}${'Reserved for payments in flight'.padEnd(46)}${c.reset}${fmtSats(reserved)}`);
+    if (allocated > 0 || reserved > 0) lines.push(`  ${'Spendable'.padEnd(46)}${fmtSats(spendable)}`);
 
     // Balance trend sparkline
     var ds = getDs(client);
@@ -671,7 +681,14 @@ export async function payPanel(client) {
 
     try {
         var bal = await client.get('/api/v1/balance');
-        lines.push(`  ${c.muted}Available balance:${c.reset} ${fmtSats(bal.total_sats)}`);
+        // total_sats is the whole pool; only spendable_sats may actually be
+        // sent. An older server reports just the total - fall back to it.
+        var allocated = bal.allocated_sats || 0;
+        var reserved = bal.reserved_sats || 0;
+        var spendable = bal.spendable_sats ?? bal.total_sats ?? 0;
+        lines.push(`  ${c.muted}You can send:${c.reset} ${fmtSats(spendable)}`);
+        if (allocated > 0) lines.push(`  ${c.dim}of ${Number(bal.total_sats || 0).toLocaleString()} in pool, ${allocated.toLocaleString()} allocated${c.reset}`);
+        if (reserved > 0) lines.push(`  ${c.dim}${reserved.toLocaleString()} sats committed to payments in flight${c.reset}`);
         lines.push('');
     } catch (e) { /* skip */ }
 

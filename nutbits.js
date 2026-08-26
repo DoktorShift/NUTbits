@@ -22,6 +22,8 @@ import { isRestorableNwcConnection } from './store/connection-utils.js';
 import { startApiServer } from './api/server.js';
 import { createLedger } from './ledger.js';
 import { createKeyedMutex } from './lib/mutex.js';
+import { createInstanceLock, lockPathFor } from './lib/instance-lock.js';
+import { validateConfig } from './lib/config-validate.js';
 import bolt11Lib from 'bolt11';
 import crypto from 'crypto';
 import fs from 'fs';
@@ -54,8 +56,14 @@ var config = {
     apiPort:             process.env.NUTBITS_API_PORT || null,
     apiToken:            process.env.NUTBITS_API_TOKEN || null,
 };
+
 // Backward compat: mintUrl = first configured mint
 config.mintUrl = config.mintUrls[0];
+
+// Corrected here, before anything reads it. Boot suppresses log output until
+// it has finished drawing, so the notes are surfaced on the boot screen and
+// logged again once logging is live.
+var configNotes = validateConfig(config);
 
 // ── Logging ────────────────────────────────────────────────────────────────
 
@@ -336,8 +344,9 @@ var createWalletForMint = (mintUrl) => {
 
 // ── Store + Payment Lock ──────────────────────────────────────────────────
 
-var store = null;  // initialized at startup
-var ledger = null; // initialized at startup, immediately after the store
+var store = null;        // initialized at startup
+var ledger = null;       // initialized at startup, immediately after the store
+var instanceLock = null; // held for the lifetime of the process
 
 // Serializes proof selection per mint, so two melts can never pick the same
 // proofs. This protects the PROOF POOL. It says nothing about which connection
@@ -1572,6 +1581,34 @@ var bootWait = ms => new Promise(r => setTimeout(r, ms));
     // Buffer boot warnings to show after the clean checks
     var bootWarnings = [];
 
+    // ── Config validation ─────────────────────────────────────────
+    for (var note of configNotes) {
+        bootWarnings.push(`  ${c.yellow}!${c.reset}  ${c.yellow}${note}${c.reset}`);
+    }
+
+    // ── Single instance ───────────────────────────────────────────
+    // Before the store opens: two processes on one state backend double-spend.
+    instanceLock = createInstanceLock(lockPathFor(config));
+    var claimed = instanceLock.acquire();
+    if (!claimed.ok) {
+        console.log('');
+        console.log(`  ${c.red}${c.bold}NUTbits is already running${c.reset}`);
+        if (claimed.heldBy) {
+            console.log(`  ${c.dim}Another instance (pid ${claimed.heldBy}) holds ${instanceLock.path}${c.reset}`);
+        } else {
+            console.log(`  ${c.dim}${claimed.error}${c.reset}`);
+        }
+        console.log('');
+        console.log(`  ${c.dim}Two instances sharing one state backend can spend the same${c.reset}`);
+        console.log(`  ${c.dim}ecash twice. Stop the other one first: npm run nutbits:stop${c.reset}`);
+        console.log(`  ${c.dim}If no instance is running, remove the lock file by hand.${c.reset}`);
+        console.log('');
+        process.exit(1);
+    }
+    // Released on every exit path, including the fatal ones further down.
+    // 'exit' handlers run synchronously and release() does no async work.
+    process.on('exit', () => instanceLock.release());
+
     // ── Relay URL Validation ─────────────────────────────────────
     for (var relayUrl of config.relays) {
         try {
@@ -1670,6 +1707,36 @@ var bootWait = ms => new Promise(r => setTimeout(r, ms));
             { dedicated: true, dedicated_balance_msat: 0, created_at: Math.floor(Date.now() / 1000) }
         )).nwc_string;
         connSp.stop(`${c.green}●${c.reset}`, `1 created (see NWC string below)`);
+    }
+
+    // ── Interrupted payments ──────────────────────────────────────
+    // Reservations live in memory, so a crash between the melt and its
+    // settlement leaves nothing recording that funds were committed. The
+    // transaction record IS durable and is written BEFORE the melt, so an
+    // outgoing payment that is neither paid nor failed is precisely one whose
+    // outcome we never learned. The mint knows; we do not. Surface it so an
+    // operator can reconcile, rather than meeting it later as a balance that
+    // does not add up.
+    var interrupted = [];
+    for (var connPk in nutbits.state.nostr_state.nwc_info) {
+        var txs = nutbits.state.nostr_state.nwc_info[connPk]?.tx_history || {};
+        for (var txHash in txs) {
+            var tx = txs[txHash];
+            if (tx && tx.type === 'outgoing' && !tx.paid && !tx.err_msg) {
+                interrupted.push({
+                    connection: connPk.slice(0, 8) + '...',
+                    payment_hash: txHash.slice(0, 12) + '...',
+                    sats: Math.floor((Number(tx.amount) || 0) / 1000),
+                });
+            }
+        }
+    }
+    if (interrupted.length > 0) {
+        log.error('RECONCILE: outgoing payments with no recorded outcome', {
+            count: interrupted.length,
+            payments: interrupted.slice(0, 20),
+        });
+        bootWarnings.push(`  ${c.yellow}!${c.reset}  ${c.yellow}${interrupted.length} outgoing payment${interrupted.length === 1 ? '' : 's'} with no recorded outcome - check the mint (details in logs)${c.reset}`);
     }
 
     // ── Relays - check status after connections established ───────
@@ -1864,6 +1931,7 @@ var bootWait = ms => new Promise(r => setTimeout(r, ms));
 
     // Restore log level
     log._level = savedLogLevel;
+    for (var cfgNote of configNotes) log.warn('CONFIG: ' + cfgNote);
 
     // Enter live mode: clear screen, status bar + formatted log stream
     installLiveLogger();

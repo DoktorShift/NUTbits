@@ -5,6 +5,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import { deriveKey, deriveKeyLegacy, encryptValue, decryptValue, decryptState, proofId } from './crypto-utils.js';
 import { isPersistableConnection } from './connection-utils.js';
+import { createKeyedMutex } from '../lib/mutex.js';
 
 var SCHEMA_VERSION = 1;
 
@@ -14,6 +15,9 @@ export class SqliteStore {
     #dbPath;
     #passphrase;
     #stateFile; // .enc file path for migration
+    // Only updateTx needs this - every other method here is synchronous
+    // better-sqlite3 work and so is already atomic within the process.
+    #txLock = createKeyedMutex(); // keyed on app_pubkey + ':' + payment_hash
 
     constructor({ sqlitePath, passphrase, stateFile }) {
         this.#dbPath = sqlitePath;
@@ -193,10 +197,15 @@ export class SqliteStore {
     }
 
     async updateTx(appPubkey, pmthash, fields) {
-        var tx = await this.getTx(appPubkey, pmthash);
-        if (!tx) return;
-        Object.assign(tx, fields);
-        await this.setTx(appPubkey, pmthash, tx);
+        // The two awaits yield to the microtask queue between the read and the
+        // write, so this is the one method here that is NOT atomic: concurrent
+        // updates to one tx interleave and the second clobbers the first.
+        return this.#txLock(appPubkey + ':' + pmthash, async () => {
+            var tx = await this.getTx(appPubkey, pmthash);
+            if (!tx) return;
+            Object.assign(tx, fields);
+            await this.setTx(appPubkey, pmthash, tx);
+        });
     }
 
     async listTxs(appPubkey, filters = {}) {

@@ -106,7 +106,21 @@ const canPay = computed(() => {
   return false
 })
 
-const insufficientBalance = computed(() => effectiveAmount.value > 0 && effectiveAmount.value > balanceStore.total_sats)
+// The server rejects anything above the spendable figure - the pool minus what
+// dedicated connections hold and what is reserved for payments in flight - so
+// the button has to gate on that same number, not on the whole pool.
+const insufficientBalance = computed(() => effectiveAmount.value > 0 && effectiveAmount.value > balanceStore.spendable_sats)
+
+// Why a send is refused while the pool still looks big enough. Null when the
+// whole pool is spendable, which is the case for a wallet with no dedicated
+// connections.
+const allocationNote = computed(() => {
+  const parts = []
+  if (balanceStore.allocated_sats > 0) parts.push(`${balanceStore.formattedAllocated} sats are allocated to dedicated connections`)
+  if (balanceStore.reserved_sats > 0) parts.push(`${balanceStore.formattedReserved} sats are reserved for payments in flight`)
+  if (parts.length === 0) return null
+  return `Your pool holds ${balanceStore.formattedTotal} sats, but ${parts.join(' and ')}.`
+})
 
 const amountOutOfRange = computed(() => {
   if (inputType.value !== 'lnaddr' || !lnAddrMeta.value || effectiveAmount.value <= 0) return null
@@ -224,8 +238,9 @@ onMounted(() => {
         <div class="px-5 pt-5 pb-3 flex items-center justify-between">
           <h1 class="text-lg font-semibold text-nutbits-100">Send</h1>
           <div class="text-right">
-            <p class="text-xs text-nutbits-500">{{ activeMintName || 'Balance' }}</p>
-            <p class="text-sm font-semibold text-nutbits-100 tabular-nums">{{ balanceStore.formattedTotal }} sats</p>
+            <p class="text-xs text-nutbits-500">Spendable{{ activeMintName ? ` at ${activeMintName}` : '' }}</p>
+            <p class="text-sm font-semibold text-nutbits-100 tabular-nums">{{ balanceStore.formattedSpendable }} sats</p>
+            <p v-if="balanceStore.allocated_sats > 0" class="text-[10px] text-nutbits-500 tabular-nums">{{ balanceStore.formattedAllocated }} allocated</p>
           </div>
         </div>
 
@@ -357,7 +372,8 @@ onMounted(() => {
                 <p class="text-amber-400 text-xs">{{ amountOutOfRange }}</p>
               </div>
               <div v-if="insufficientBalance && effectiveAmount > 0" class="bg-red-500/10 border border-red-500/30 rounded-lg px-4 py-2.5">
-                <p class="text-red-400 text-xs">Insufficient balance. You have {{ balanceStore.formattedTotal }} sats.</p>
+                <p class="text-red-400 text-xs">Insufficient balance. You can send {{ balanceStore.formattedSpendable }} sats.</p>
+                <p v-if="allocationNote" class="text-nutbits-400 text-[10px] mt-1">{{ allocationNote }}</p>
               </div>
             </div>
           </template>
@@ -375,6 +391,15 @@ onMounted(() => {
               </p>
             </div>
             <Badge v-if="insufficientBalance" variant="error" label="Insufficient balance" />
+          </div>
+
+          <!-- BOLT11: why the pool is not all available (only when some of it is claimed) -->
+          <div
+            v-if="inputType === 'bolt11' && decodedInfo && insufficientBalance && allocationNote"
+            class="bg-red-500/10 border border-red-500/30 rounded-lg px-4 py-2.5"
+          >
+            <p class="text-red-400 text-xs">Insufficient balance. You can send {{ balanceStore.formattedSpendable }} sats.</p>
+            <p class="text-nutbits-400 text-[10px] mt-1">{{ allocationNote }}</p>
           </div>
 
           <!-- Error -->

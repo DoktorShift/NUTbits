@@ -49,15 +49,27 @@ export async function run(client, args) {
     if (all) {
         amount = 0; // API treats 0 as "withdraw all"
     } else if (!amount || amount <= 0) {
+        // dedicated_balance_msat is the connection's allocation, not what can
+        // necessarily leave it: sats committed to a payment still in flight are
+        // refused by the server. Only the count of in-flight payments is
+        // exposed, so say the allocation may be locked rather than promising
+        // the full figure. Quiet when nothing is in flight.
+        var inFlight = 0;
+        try {
+            var st = await client.get('/api/v1/status');
+            inFlight = st.payments_in_flight || 0;
+        } catch (e) { /* skip */ }
+
         print('');
         print(kv('  Connection', `${c.white}${c.bold}${conn.label}${c.reset}`));
-        print(kv('  Available', `${c.yellow}${dedBal.toLocaleString()}${c.reset} sats`));
+        print(kv(inFlight > 0 ? '  Allocated' : '  Available', `${c.yellow}${dedBal.toLocaleString()}${c.reset} sats`));
+        if (inFlight > 0) print(`  ${c.dim}${inFlight} payment${inFlight === 1 ? '' : 's'} in flight - any sats committed to ${inFlight === 1 ? 'it' : 'them'} cannot be withdrawn yet.${c.reset}`);
         print('');
 
         var withdrawChoice = await select({
             message: 'How much?',
             options: [
-                { label: `All (${dedBal.toLocaleString()} sats)`, value: 0 },
+                { label: inFlight > 0 ? 'All that is free' : `All (${dedBal.toLocaleString()} sats)`, value: 0 },
                 { label: 'Custom amount', value: -1 },
             ],
         });
@@ -81,7 +93,9 @@ export async function run(client, args) {
     }
 
     // Withdraw
-    var label = amount === 0 ? `all ${dedBal.toLocaleString()} sats` : `${amount.toLocaleString()} sats`;
+    var label = amount === 0
+        ? (inFlight > 0 ? 'all free sats' : `all ${dedBal.toLocaleString()} sats`)
+        : `${amount.toLocaleString()} sats`;
     var sp = spinner(`Withdrawing ${label}`);
     sp.start();
 

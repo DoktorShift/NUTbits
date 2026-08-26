@@ -15,6 +15,10 @@ nutbits_state.enc.migrated
 *.enc.tmp
 *.enc.migrated
 
+# Single-instance lock (pid file, created at boot)
+*.enc.lock
+*.db.lock
+
 # SQLite database (contains encrypted proofs + keys)
 *.db
 *.db-wal

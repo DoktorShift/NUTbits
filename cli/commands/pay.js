@@ -10,10 +10,10 @@ export async function run(client, args) {
         print(`  ${c.muted}Send sats from your ecash balance to a Lightning invoice.${c.reset}`);
         print('');
 
-        // Show balance upfront so the user knows what they have
+        // Show upfront what the user can actually send
         try {
             var status = await client.get('/api/v1/status');
-            print(kv('Your balance', sats(status.balance_sats)));
+            printSpendable(status);
             print('');
         } catch (e) { /* skip */ }
 
@@ -37,11 +37,11 @@ export async function run(client, args) {
     print('');
     print(`  ${c.dim}${'─'.repeat(50)}${c.reset}`);
 
-    // Show balance if not already shown
+    // Show spendable balance if not already shown
     if (!status) {
         try {
             status = await client.get('/api/v1/status');
-            print(kv('Your balance', sats(status.balance_sats)));
+            printSpendable(status);
         } catch (e) { /* skip */ }
     }
 
@@ -49,8 +49,17 @@ export async function run(client, args) {
     var amountHint = extractAmountFromInvoice(invoice);
     if (amountHint) {
         print(kv('Amount', `${c.yellow}${c.bold}${amountHint.toLocaleString()}${c.reset}${c.muted} sats${c.reset}`));
-        if (status?.balance_sats && amountHint > status.balance_sats) {
-            print(`  ${c.red}${c.bold}  Warning: this exceeds your current balance!${c.reset}`);
+        // Gate on spendable, not the pool total - the server does the same and
+        // would reject the payment. Warn only; the confirm below still decides.
+        if (status && amountHint > spendableOf(status)) {
+            print(`  ${c.red}${c.bold}  Warning: this exceeds what you can send!${c.reset}`);
+            var reasons = [];
+            if ((status.allocated_sats || 0) > 0) reasons.push(`${status.allocated_sats.toLocaleString()} sats allocated to dedicated connections`);
+            if ((status.reserved_sats || 0) > 0) reasons.push(`${status.reserved_sats.toLocaleString()} sats committed to payments in flight`);
+            if (reasons.length) {
+                print(`  ${c.muted}    ${Number(status.balance_sats || 0).toLocaleString()} sats in the pool, but:${c.reset}`);
+                for (var reason of reasons) print(`  ${c.muted}    - ${reason}${c.reset}`);
+            }
         }
     }
     print(kv('Invoice', `${c.dim}${invoice.slice(0, 20)}...${invoice.slice(-8)}${c.reset}`));
@@ -90,6 +99,22 @@ export async function run(client, args) {
         print(`  ${c.dim}Your balance was not affected.${c.reset}`);
         print('');
     }
+}
+
+// ── Helper: what the operator may actually send ──────────────────────────
+// The pool total is not spendable in full: dedicated connections claim a
+// slice of it and payments in flight hold another. Older servers report only
+// balance_sats - fall back to it rather than printing undefined.
+
+function spendableOf(status) {
+    return status?.spendable_sats ?? status?.balance_sats ?? 0;
+}
+
+function printSpendable(status) {
+    var withheld = (status?.allocated_sats || 0) + (status?.reserved_sats || 0);
+    var line = sats(spendableOf(status));
+    if (withheld > 0) line += `  ${c.dim}of ${Number(status.balance_sats || 0).toLocaleString()} sats in the pool${c.reset}`;
+    print(kv('You can send', line));
 }
 
 // ── Helper: extract sats from BOLT11 invoice prefix ──────────────────────
