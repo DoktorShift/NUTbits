@@ -2,7 +2,7 @@
 
 # Service Setup
 
-By default, NUTbits runs in your terminal — close the window and the bridge stops. A **service** registers NUTbits with your operating system's process manager so it starts on boot, restarts on crashes, and keeps running after you log out. If you plan to run NUTbits 24/7 (especially on a VPS), this is what you want.
+By default, NUTbits runs in your terminal - close the window and the bridge stops. A **service** registers NUTbits with your operating system's process manager so it starts on boot, restarts on crashes, and keeps running after you log out. If you plan to run NUTbits 24/7 (especially on a VPS), this is what you want.
 
 NUTbits ships one-command installers for both platforms:
 
@@ -11,7 +11,7 @@ NUTbits ships one-command installers for both platforms:
 | macOS | `launchd` | `npm run service:mac` | Backend + GUI services |
 | Linux | `systemd --user` | `npm run service:linux` | Backend + GUI services |
 
-If you **don't** need your OS to manage the process — for example, during development or quick testing — use `npm run nutbits` instead (see [INSTALL.md](INSTALL.md)).
+If you **don't** need your OS to manage the process - for example, during development or quick testing - use `npm run nutbits` instead (see [INSTALL.md](INSTALL.md)).
 
 ## Prerequisites
 
@@ -102,7 +102,7 @@ systemctl --user daemon-reload
 
 ## Day-to-Day
 
-Once the service is running, you can still manage NUTbits from the terminal. The CLI and TUI connect to the same local API — the service just keeps everything alive.
+Once the service is running, you can still manage NUTbits from the terminal. The CLI and TUI connect to the same local API - the service just keeps everything alive.
 
 ```bash
 nutbits                # interactive TUI dashboard
@@ -110,14 +110,14 @@ nutbits status         # quick health check
 nutbits balance        # check balance
 ```
 
-> Requires `npm link` — see [INSTALL.md](INSTALL.md#management-console). Or use `npm run cli` / `node bin/nutbits.js` instead.
+> Requires `npm link` - see [INSTALL.md](INSTALL.md#management-console). Or use `npm run cli` / `node bin/nutbits.js` instead.
 
 ---
 
 ## Related
 
-- [INSTALL.md](INSTALL.md) — local setup (bare metal, Docker)
-- [DEPLOY.md](DEPLOY.md) — VPS deployment with HTTPS (Caddy)
-- [LAZYDEPLOY.md](LAZYDEPLOY.md) — quick deploy with setup wizard
-- [CLI.md](CLI.md) — full CLI command reference
-- [CONSOLE.md](CONSOLE.md) — day-to-day workflows and TUI usage
+- [INSTALL.md](INSTALL.md) - local setup (bare metal, Docker)
+- [DEPLOY.md](DEPLOY.md) - VPS deployment with HTTPS (Caddy)
+- [LAZYDEPLOY.md](LAZYDEPLOY.md) - quick deploy with setup wizard
+- [CLI.md](CLI.md) - full CLI command reference
+- [CONSOLE.md](CONSOLE.md) - day-to-day workflows and TUI usage

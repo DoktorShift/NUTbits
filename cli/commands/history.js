@@ -36,13 +36,13 @@ export async function run(client, args) {
 
     var headers = ['Time', 'Type', 'Amount', 'Status', 'Connection', 'Hash'];
     var rows = d.transactions.map(tx => {
-        var time = tx.created_at ? relativeTime(tx.created_at * 1000) : '—';
+        var time = tx.created_at ? relativeTime(tx.created_at * 1000) : '-';
         var type = tx.type === 'incoming' ? `${c.green}← in${c.reset}` : `${c.red}→ out${c.reset}`;
         var amount = sats(Math.floor((tx.amount || 0) / 1000));
         var status = tx.settled_at ? `${c.green}settled${c.reset}`
             : tx.err_msg ? `${c.red}failed${c.reset}`
             : `${c.yellow}pending${c.reset}`;
-        var conn = `${c.muted}${tx.connection_label || '—'}${c.reset}`;
+        var conn = `${c.muted}${tx.connection_label || '-'}${c.reset}`;
         var hash = `${c.dim}${(tx.payment_hash || '').slice(0, 8)}…${c.reset}`;
         return [time, type, amount, status, conn, hash];
     });

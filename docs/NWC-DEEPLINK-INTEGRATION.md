@@ -1,15 +1,15 @@
 # NWC Deep Link Integration
 
 > **Audience:** App developers integrating their app with NUTbits via deep links.
-> This is the full protocol spec — how the deeplink flow works, what your app needs to implement, and how the dedicated balance model works.
+> This is the full protocol spec - how the deeplink flow works, what your app needs to implement, and how the dedicated balance model works.
 >
-> Looking to **register your app** in the NUTbits catalog? See [DEEPLINK-APPS.md](./DEEPLINK-APPS.md) instead — it's a quick step-by-step for submitting a PR.
+> Looking to **register your app** in the NUTbits catalog? See [DEEPLINK-APPS.md](./DEEPLINK-APPS.md) instead - it's a quick step-by-step for submitting a PR.
 
 **[How It Works](#how-it-works) · [Dedicated Balance](#dedicated-balance-model) · [Integration Steps](#integration-steps) · [App Catalog](#the-nutbits-app-catalog) · [Funding](#funding-a-dedicated-connection) · [Errors](#error-handling) · [Local Dev](#local-development) · [Checklist](#checklist-for-app-developers)**
 
 Connect your app to a NUTbits wallet in one tap. No QR codes, no copy-paste.
 
-Every deeplink connection is **dedicated** — it gets its own isolated balance starting at 0 sats. The user funds it explicitly through NUTbits. Your app never has access to the full wallet.
+Every deeplink connection is **dedicated** - it gets its own isolated balance starting at 0 sats. The user funds it explicitly through NUTbits. Your app never has access to the full wallet.
 
 ---
 
@@ -32,7 +32,7 @@ Your App                              NUTbits
 7. Store it, start using NIP-47
 
 The entire flow happens in one redirect.
-The user stays in your app — no manual
+The user stays in your app - no manual
 switching to NUTbits needed.
 
 Your app can only spend what was
@@ -95,7 +95,7 @@ window.location.href = nutbitsUrl + '/connect?' + params.toString()
 ```
 
 ```swift
-// iOS — use your app's URI scheme as callback
+// iOS - use your app's URI scheme as callback
 let url = "nostrnwc://connect?appname=MyApp&appicon=https%3A%2F%2Fmyapp.com%2Ficon.png&callback=myapp%3A%2F%2Fnwc-connected"
 UIApplication.shared.open(URL(string: url)!)
 ```
@@ -160,13 +160,13 @@ NUTbits separates apps into two registries:
 
 | Registry | File | Connection type |
 |----------|------|-----------------|
-| `wizardApps` | `gui/src/data/appCatalog.js` | Manual flow — dedicated by default (user can choose shared) |
-| `deeplinkApps` | `api/deeplink-apps.js` | Automatic flow — always dedicated (own balance, starts at 0) |
+| `wizardApps` | `gui/src/data/appCatalog.js` | Manual flow - dedicated by default (user can choose shared) |
+| `deeplinkApps` | `api/deeplink-apps.js` | Automatic flow - always dedicated (own balance, starts at 0) |
 
 When your `appname` matches an entry in `deeplinkApps`, the approval screen pre-fills your app's recommended permissions and budget limits, and shows a "Verified app" badge.
 
 **Benefits of being in the deeplink registry:**
-- Users see "Verified app — permissions pre-configured"
+- Users see "Verified app - permissions pre-configured"
 - Permissions and limits match what your app actually needs
 - Consistent experience across all NUTbits installations
 
@@ -250,7 +250,7 @@ Omit `amount_sats` or set to 0 to withdraw everything.
 | Connection fails | NUTbits shows an error screen with retry. Your callback is not called. |
 | No callback param | NUTbits displays the NWC string on screen for manual copy. |
 | Insufficient balance | `pay_invoice` returns `INSUFFICIENT_BALANCE` with the available sats. The user needs to fund the connection. |
-| Unknown app | Works fine — all permissions enabled by default, user configures manually. |
+| Unknown app | Works fine - all permissions enabled by default, user configures manually. |
 
 ---
 
@@ -258,14 +258,14 @@ Omit `amount_sats` or set to 0 to withdraw everything.
 
 NUTbits runs locally until NUTbits Cloud ships with a public domain.
 
-Deeplinks work directly on the **API port** — no GUI needed.
+Deeplinks work directly on the **API port** - no GUI needed.
 
 | Service | Default Port | Env Variable |
 |---------|-------------|--------------|
 | API (deeplinks work here) | `3338` | `NUTBITS_API_PORT` |
 | GUI (optional) | `5173` / `8080` | `NUTBITS_GUI_PORT` |
 
-**Quick test — open directly in browser:**
+**Quick test - open directly in browser:**
 ```
 http://localhost:3338/connect?appname=TestApp&callback=
 ```
@@ -285,11 +285,11 @@ Your app should ask the user for their NUTbits URL once and store it. When NUTbi
 
 | File | Purpose |
 |------|---------|
-| `api/server.js` | `GET /connect` — deeplink entry point, served by the API (no GUI needed) |
+| `api/server.js` | `GET /connect` - deeplink entry point, served by the API (no GUI needed) |
 | `api/deeplink-page.js` | Self-contained HTML5 page with connection animation |
 | `api/handlers/index.js` | `createDeeplinkConnection()`, `POST /api/v1/connections`, `/fund`, `/withdraw` |
-| `api/deeplink-apps.js` | Deeplink app registry — permissions, budgets, callback schemes |
-| `gui/src/data/appCatalog.js` | Wizard app catalog — manual paste flow (GUI only) |
+| `api/deeplink-apps.js` | Deeplink app registry - permissions, budgets, callback schemes |
+| `gui/src/data/appCatalog.js` | Wizard app catalog - manual paste flow (GUI only) |
 | `nutbits.js` | NWC command handlers with dedicated balance logic |
 
 ---
@@ -324,7 +324,7 @@ To register your app as a known deeplink partner:
 - Dedicated connections cannot access the main wallet balance.
 - The NWC secret is only sent to the callback URI.
 - Connections can be revoked at any time. Balance returns to main wallet.
-- Non-dedicated connections (manual NWC) are protected — their available balance excludes funds allocated to dedicated connections.
+- Non-dedicated connections (manual NWC) are protected - their available balance excludes funds allocated to dedicated connections.
 
 ---
 
@@ -332,4 +332,4 @@ To register your app as a known deeplink partner:
 
 > Not for app developers. Backend context for NUTbits maintainers.
 
-**Auto-fund on connect (not implemented):** The deeplink app entry could carry a `defaultFundSats` field — a suggested amount to fund the connection with immediately after approval. The connection page would show "Fund with X sats?" before redirecting. This removes the manual funding step and improves first-use UX. Deferred until the funding flow is proven in production. When ready, add `defaultFundSats` to the deeplink app schema and wire it into `api/deeplink-page.js` post-connection.
+**Auto-fund on connect (not implemented):** The deeplink app entry could carry a `defaultFundSats` field - a suggested amount to fund the connection with immediately after approval. The connection page would show "Fund with X sats?" before redirecting. This removes the manual funding step and improves first-use UX. Deferred until the funding flow is proven in production. When ready, add `defaultFundSats` to the deeplink app schema and wire it into `api/deeplink-page.js` post-connection.

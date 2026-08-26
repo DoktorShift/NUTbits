@@ -1,10 +1,10 @@
 /**
- * Deeplink connection page — self-contained HTML5 served by the API.
+ * Deeplink connection page - self-contained HTML5 served by the API.
  * No Vue, no GUI dependency. Works in headless mode.
  *
  * Three-phase UX:
- *   Phase 1: "Connecting..." — bridge animation, POST fires in background
- *   Phase 2: "Connected" — metadata panel slides in, user reviews details
+ *   Phase 1: "Connecting..." - bridge animation, POST fires in background
+ *   Phase 2: "Connected" - metadata panel slides in, user reviews details
  *   Phase 3: User clicks "Continue" → brief "Redirecting..." → navigates back
  *
  * The page makes a POST /connect call to create the connection,
@@ -150,7 +150,7 @@ body {
   stroke-dasharray: 240; stroke-dashoffset: 240;
 }
 
-/* Phase: connecting — amber path draws in, pulsing */
+/* Phase: connecting - amber path draws in, pulsing */
 .phase-connecting .bridge-path {
   stroke: var(--amber);
   animation: path-draw 1.6s cubic-bezier(.4,0,.2,1) forwards,
@@ -159,7 +159,7 @@ body {
 @keyframes path-draw { to { stroke-dashoffset: 0; } }
 @keyframes path-pulse { 0%,100% { opacity: 1; } 50% { opacity: .5; } }
 
-/* Phase: connected — green path, no pulse */
+/* Phase: connected - green path, no pulse */
 .phase-connected .bridge-path,
 .phase-redirecting .bridge-path {
   stroke: var(--green);
@@ -168,7 +168,7 @@ body {
   transition: stroke .4s ease;
 }
 
-/* Phase: error — red, partial */
+/* Phase: error - red, partial */
 .phase-error .bridge-path {
   stroke: var(--red);
   stroke-dashoffset: 120;
@@ -176,7 +176,7 @@ body {
 }
 @keyframes path-draw-partial { to { stroke-dashoffset: 120; } }
 
-/* Signal dot — only visible when connected */
+/* Signal dot - only visible when connected */
 .signal { opacity: 0; transition: opacity .3s ease; }
 .phase-connected .signal,
 .phase-redirecting .signal { opacity: .9; }
@@ -378,7 +378,7 @@ body {
       <text x="80" y="122" text-anchor="middle" fill="#625a52" font-size="11">${esc(appName.length > 14 ? appName.slice(0, 14) + '...' : appName)}</text>
       <text x="320" y="122" text-anchor="middle" fill="#625a52" font-size="11">NUTbits</text>
 
-      <!-- Center: spinner (connecting) / check (connected) / ! (error) — above the bridge line -->
+      <!-- Center: spinner (connecting) / check (connected) / ! (error) - above the bridge line -->
       <g class="center-spinner-g" transform="translate(200,48)">
         <circle class="center-spinner" r="10" fill="none" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="16 48" stroke-linecap="round"/>
       </g>

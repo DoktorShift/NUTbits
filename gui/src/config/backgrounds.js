@@ -2,11 +2,11 @@
  * Lock screen background presets.
  *
  * Each preset has:
- *   id       — unique key, stored in localStorage
- *   name     — display label
- *   type     — 'whatamesh' | 'neat' | 'static'
- *   preview  — CSS gradient string for the thumbnail
- *   config   — library-specific config object
+ *   id       - unique key, stored in localStorage
+ *   name     - display label
+ *   type     - 'whatamesh' | 'neat' | 'static'
+ *   preview  - CSS gradient string for the thumbnail
+ *   config   - library-specific config object
  */
 
 // ── Whatamesh presets ───────────────────────────────────────────

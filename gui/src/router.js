@@ -72,18 +72,18 @@ const router = createRouter({
   ],
 })
 
-// Auth guard — redirect to login if no token is stored
+// Auth guard - redirect to login if no token is stored
 router.beforeEach(async (to) => {
   if (to.meta.public) return true
 
   const token = localStorage.getItem('nutbits_api_token')
   if (token) return true
 
-  // No token in localStorage — try auto-detect for local use
+  // No token in localStorage - try auto-detect for local use
   const result = await api.autoDetectToken()
   if (result.ok) return true
 
-  // No token available — send to login
+  // No token available - send to login
   return { name: 'Login', replace: true }
 })
 

@@ -1,4 +1,4 @@
-# Relay Pooling — Scalability Discussion
+# Relay Pooling - Scalability Discussion
 
 > Status: Proposal. Not implemented yet.
 
@@ -19,7 +19,7 @@ Each WebSocket also runs a reconnection loop (polling every 5s). At scale, this 
 ## How It Works Today
 
 ```
-nutbits.js — createNWCconnection() → startRelayLoop(pubkey)
+nutbits.js - createNWCconnection() → startRelayLoop(pubkey)
 
 For EACH connection:
   1. Opens a new WebSocket to every configured relay
@@ -34,7 +34,7 @@ pools = {
 }
 ```
 
-Each relay subscription filters by `#p: [pubkey]` — the connection's specific pubkey. Since every connection has a unique pubkey, we can't share subscriptions. So every connection = new WebSockets.
+Each relay subscription filters by `#p: [pubkey]` - the connection's specific pubkey. Since every connection has a unique pubkey, we can't share subscriptions. So every connection = new WebSockets.
 
 ## Why This Matters
 
@@ -94,17 +94,17 @@ Goes from **O(connections × relays)** to **O(relays)**.
 ## What About Notifications?
 
 NUTbits already implements NIP-47 notifications:
-- `payment_received` (kind 23197) — push when an incoming invoice settles
-- `payment_sent` (kind 23197) — push when an outgoing payment completes
+- `payment_received` (kind 23197) - push when an incoming invoice settles
+- `payment_sent` (kind 23197) - push when an outgoing payment completes
 
 These are **wallet → app** (we push TO the app). They use the same relay connections.
 
 Notifications don't reduce the relay load because:
-- We are the **wallet side** — we MUST listen for incoming requests (kind 23194)
-- The app sends requests addressed to our pubkey — we have to be subscribed
+- We are the **wallet side** - we MUST listen for incoming requests (kind 23194)
+- The app sends requests addressed to our pubkey - we have to be subscribed
 - Notifications ride on the same connections, going the other direction
 
-However, notifications reduce **app-side polling**. If the app supports notifications, it doesn't need to repeatedly call `get_balance` or `lookup_invoice` to check for updates. This means fewer incoming NWC events for us to process — less CPU, not fewer WebSockets.
+However, notifications reduce **app-side polling**. If the app supports notifications, it doesn't need to repeatedly call `get_balance` or `lookup_invoice` to check for updates. This means fewer incoming NWC events for us to process - less CPU, not fewer WebSockets.
 
 ### What if apps DON'T support notifications?
 
@@ -115,7 +115,7 @@ We already advertise notification support in `get_info`:
 { "notifications": ["payment_received", "payment_sent"] }
 ```
 
-Apps that read this can subscribe to notifications instead of polling. We can't force it — it's up to the app developer.
+Apps that read this can subscribe to notifications instead of polling. We can't force it - it's up to the app developer.
 
 ## Implementation Notes
 
@@ -123,10 +123,10 @@ If we decide to build the shared pool:
 
 ### What changes
 
-- `connectRelay()` → becomes `ensureRelayConnected(url)` — opens WebSocket only if not already open
-- `startRelayLoop()` → becomes `addToPool(pubkey)` — adds pubkey to the shared subscription filter
+- `connectRelay()` → becomes `ensureRelayConnected(url)` - opens WebSocket only if not already open
+- `startRelayLoop()` → becomes `addToPool(pubkey)` - adds pubkey to the shared subscription filter
 - `pools[pubkey]` → replaced by `sharedPool[relayUrl]` with a `Set` of active pubkeys
-- Revoke → calls `removeFromPool(pubkey)` — updates filter, keeps WebSocket alive
+- Revoke → calls `removeFromPool(pubkey)` - updates filter, keeps WebSocket alive
 - Reconnection → one loop per relay, not per connection
 - `broadcastToConnection()` → uses the shared pool, publishes on all relays
 
@@ -136,7 +136,7 @@ If we decide to build the shared pool:
 - Notification publishing (same `sendNotification`, uses shared pool)
 - NWC protocol logic (unchanged)
 - Connection creation API (unchanged)
-- All CLI/GUI/TUI (unchanged — they don't know about relay internals)
+- All CLI/GUI/TUI (unchanged - they don't know about relay internals)
 
 ### Risk
 
@@ -144,7 +144,7 @@ Some relays may have limits on how many pubkeys you can filter in one subscripti
 
 ### Nostr relay filter spec (NIP-01)
 
-> "A filter with multiple values in a tag filter is interpreted as an OR — the event must match any of the values."
+> "A filter with multiple values in a tag filter is interpreted as an OR - the event must match any of the values."
 
 This confirms the approach works per spec. The `#p` array is OR-matched.
 
@@ -152,8 +152,8 @@ This confirms the approach works per spec. The `#p` array is OR-matched.
 
 Options:
 
-1. **Do nothing** — current approach works for personal use (< 20 connections)
-2. **Shared pool** — refactor for NUTbits Cloud / multi-tenant readiness
-3. **Hybrid** — shared pool with per-connection fallback for edge cases
+1. **Do nothing** - current approach works for personal use (< 20 connections)
+2. **Shared pool** - refactor for NUTbits Cloud / multi-tenant readiness
+3. **Hybrid** - shared pool with per-connection fallback for edge cases
 
-Recommendation: **Option 2** before NUTbits Cloud. It's a clean refactor of `connectRelay` and `startRelayLoop` — the rest of the codebase doesn't need to change.
+Recommendation: **Option 2** before NUTbits Cloud. It's a clean refactor of `connectRelay` and `startRelayLoop` - the rest of the codebase doesn't need to change.

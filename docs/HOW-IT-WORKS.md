@@ -114,9 +114,9 @@ nutbits connections  # see your NWC connections
 nutbits connect      # create a new connection
 ```
 
-The management console lets you create multiple NWC connections with different permissions — one for LNbits, another for a POS terminal with just pay and a daily cap. Each connection gets its own **dedicated balance** by default, so apps can only spend what you fund into them. See **[CLI.md](CLI.md)** for the full guide.
+The management console lets you create multiple NWC connections with different permissions - one for LNbits, another for a POS terminal with just pay and a daily cap. Each connection gets its own **dedicated balance** by default, so apps can only spend what you fund into them. See **[CLI.md](CLI.md)** for the full guide.
 
-External apps can also connect via **deep link** — one tap and the NWC string goes back automatically. See **[NWC-DEEPLINK-INTEGRATION.md](NWC-DEEPLINK-INTEGRATION.md)** for details.
+External apps can also connect via **deep link** - one tap and the NWC string goes back automatically. See **[NWC-DEEPLINK-INTEGRATION.md](NWC-DEEPLINK-INTEGRATION.md)** for details.
 
 ## Related Reading
 

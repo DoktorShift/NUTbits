@@ -59,7 +59,7 @@ export async function run(client, args) {
     var totalSteps = multiMint ? 6 : 5;
 
     // Step 1. Label
-    print(`  ${c.purple}Step 1 of ${totalSteps}${c.reset}  ${c.dim}— Give it a name${c.reset}`);
+    print(`  ${c.purple}Step 1 of ${totalSteps}${c.reset}  ${c.dim}- Give it a name${c.reset}`);
     var label = await input({
         message: 'Connection name:',
         placeholder: 'e.g. lnbits-main, alby-mobile',
@@ -70,7 +70,7 @@ export async function run(client, args) {
     print('');
 
     // Step 2. Permissions
-    print(`  ${c.purple}Step 2 of ${totalSteps}${c.reset}  ${c.dim}— Choose permissions${c.reset}`);
+    print(`  ${c.purple}Step 2 of ${totalSteps}${c.reset}  ${c.dim}- Choose permissions${c.reset}`);
     var permChoices = await multiSelect({
         message: 'What can this connection do?',
         description: 'Toggle permissions on/off. Most apps need pay + receive + balance.',
@@ -83,13 +83,13 @@ export async function run(client, args) {
     print('');
 
     // Step 3. Balance type
-    print(`  ${c.purple}Step 3 of ${totalSteps}${c.reset}  ${c.dim}— Balance type${c.reset}`);
+    print(`  ${c.purple}Step 3 of ${totalSteps}${c.reset}  ${c.dim}- Balance type${c.reset}`);
     var balanceChoice = await select({
         message: 'Balance isolation',
         description: 'Dedicated = own balance, starts at 0, you fund it. Shared = full wallet access.',
         options: [
-            { label: `${c.green}Dedicated${c.reset}  ${c.dim}— own balance, starts at 0 sats (recommended)${c.reset}`, value: true },
-            { label: `${c.yellow}Shared${c.reset}     ${c.dim}— full wallet access (only for apps you fully trust)${c.reset}`, value: false },
+            { label: `${c.green}Dedicated${c.reset}  ${c.dim}- own balance, starts at 0 sats (recommended)${c.reset}`, value: true },
+            { label: `${c.yellow}Shared${c.reset}     ${c.dim}- full wallet access (only for apps you fully trust)${c.reset}`, value: false },
         ],
     });
     if (balanceChoice === null) { print(`  ${c.dim}Cancelled.${c.reset}\n`); return; }
@@ -106,7 +106,7 @@ export async function run(client, args) {
     print('');
 
     // Step 4. Spending limits
-    print(`  ${c.purple}Step 4 of ${totalSteps}${c.reset}  ${c.dim}— Set spending limits${c.reset}`);
+    print(`  ${c.purple}Step 4 of ${totalSteps}${c.reset}  ${c.dim}- Set spending limits${c.reset}`);
     var dailyChoice = await select({
         message: 'Daily spending limit',
         description: 'Max total sats this connection can spend per day.',
@@ -143,7 +143,7 @@ export async function run(client, args) {
     print('');
 
     // Step 5. Lightning Address (optional)
-    print(`  ${c.purple}Step 5 of ${totalSteps}${c.reset}  ${c.dim}— Lightning Address (optional)${c.reset}`);
+    print(`  ${c.purple}Step 5 of ${totalSteps}${c.reset}  ${c.dim}- Lightning Address (optional)${c.reset}`);
     var lud16 = await input({
         message: 'Lightning Address:',
         placeholder: 'e.g. you@getalby.com (press Enter to skip)',
@@ -163,7 +163,7 @@ export async function run(client, args) {
     try {
         var mints = mintCheck || await client.get('/api/v1/mints');
         if (mints.mints?.length > 1) {
-            print(`  ${c.purple}Step 6 of ${totalSteps}${c.reset}  ${c.dim}— Choose mint${c.reset}`);
+            print(`  ${c.purple}Step 6 of ${totalSteps}${c.reset}  ${c.dim}- Choose mint${c.reset}`);
             var mintChoice = await select({
                 message: 'Which mint should this connection use?',
                 options: mints.mints.map(m => ({

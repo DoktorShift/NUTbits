@@ -115,7 +115,7 @@ export async function run(client, args) {
             return p;
         }).filter((v, i, a) => a.indexOf(v) === i).join(' ');
 
-        var created = conn.created_at ? new Date(conn.created_at * 1000).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) : '—';
+        var created = conn.created_at ? new Date(conn.created_at * 1000).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) : '-';
         var typeLabel = conn.dedicated ? `${c.green}dedicated${c.reset}` : `${c.yellow}shared${c.reset}`;
         var balance = conn.dedicated
             ? sats(Math.floor((conn.dedicated_balance_msat || 0) / 1000))

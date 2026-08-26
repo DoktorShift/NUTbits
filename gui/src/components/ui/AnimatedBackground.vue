@@ -68,7 +68,7 @@ async function mount() {
   } else if (type === 'neat') {
     cleanup = await initNeat(canvas, config)
   }
-  // 'static' type uses CSS only — no canvas init needed
+  // 'static' type uses CSS only - no canvas init needed
 }
 
 function destroy() {

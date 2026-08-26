@@ -16,7 +16,7 @@ NUTbits is a Cashu ecash to NWC (Nostr Wallet Connect) bridge. It connects to a 
 ```bash
 git clone https://github.com/DoktorShift/nutbits.git && cd nutbits
 npm install
-npm run setup            # Interactive wizard — creates .env with validation
+npm run setup            # Interactive wizard - creates .env with validation
 npm link                 # Register the 'nutbits' CLI command globally
 npm start                # Start the bridge service
 nutbits                  # Launch interactive TUI (in another terminal)
@@ -112,9 +112,9 @@ Agents working on this codebase need to understand these concepts:
 - Service fees are deducted from the sender's ecash on outgoing payments only.
 
 **Dedicated connections:**
-- All NWC connections are dedicated by default — own isolated balance starting at 0 sats.
+- All NWC connections are dedicated by default - own isolated balance starting at 0 sats.
 - Shared balance (full wallet access) requires explicit opt-in (`dedicated: false` in API).
-- Deeplink connections are ALWAYS dedicated — external apps cannot request shared access.
+- Deeplink connections are ALWAYS dedicated - external apps cannot request shared access.
 - `get_balance` returns the dedicated balance, not the global wallet.
 - `pay_invoice` checks both the dedicated balance and the global proof pool.
 - Non-dedicated connections see global balance minus all dedicated allocations.
@@ -174,8 +174,8 @@ the ONLY code permitted to write `dedicated_balance_msat`. It holds:
 | DELETE | `/api/v1/connections/:pubkey` | Revoke a connection |
 | POST | `/api/v1/connections/:pubkey/fund` | Fund a dedicated connection's balance |
 | POST | `/api/v1/connections/:pubkey/withdraw` | Withdraw from a dedicated connection |
-| GET | `/connect` | Deeplink entry — serves HTML connection page (public, no auth) |
-| POST | `/connect` | Deeplink create — returns NWC string as JSON (called by the page) |
+| GET | `/connect` | Deeplink entry - serves HTML connection page (public, no auth) |
+| POST | `/connect` | Deeplink create - returns NWC string as JSON (called by the page) |
 | POST | `/api/v1/pay` | Pay a Lightning invoice OR Lightning Address (auto-detects) |
 | POST | `/api/v1/receive` | Create a Lightning invoice (accepts mint selection) |
 | POST | `/api/v1/receive/check` | Check if invoice was paid |

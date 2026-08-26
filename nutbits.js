@@ -1357,7 +1357,7 @@ var nutbits = {
                             // there right now, which is worth telling apart from an
                             // allocation that is genuinely spent.
                             var err_msg = e.scope === 'pool' && state.dedicated
-                                ? 'wallet proofs temporarily insufficient — try again shortly'
+                                ? 'wallet proofs temporarily insufficient - try again shortly'
                                 : `insufficient balance (${Math.floor(e.availableMsat / 1000)} sats available, ${totalNeededWithFee} sats needed${serviceFee ? ` incl. ${serviceFee} service fee` : ''})`;
                             state.tx_history[pmthash].err_msg = err_msg;
                             await store.updateTx(evtAppPubkey, pmthash, { err_msg });
@@ -1790,7 +1790,7 @@ var bootWait = ms => new Promise(r => setTimeout(r, ms));
                 fs.appendFileSync(envPath, `NUTBITS_SEED=${config.seed}\n`, { mode: 0o600 });
             }
         } catch (e) {
-            // Non-fatal — user will still see the seed in the boot output
+            // Non-fatal - user will still see the seed in the boot output
         }
     }
 
@@ -2153,7 +2153,7 @@ var bootWait = ms => new Promise(r => setTimeout(r, ms));
             console.log(`  ${c.bold}${nwcString.slice(i, i + lineW)}${c.reset}`);
         }
         console.log('');
-        console.log(`  ${c.yellow}${c.bold}Copy this now${c.reset} ${c.dim}— it won't be shown again on startup.${c.reset}`);
+        console.log(`  ${c.yellow}${c.bold}Copy this now${c.reset} ${c.dim}- it won't be shown again on startup.${c.reset}`);
         console.log(`  ${c.dim}You can always retrieve it later: ${c.white}nutbits export connections${c.reset}`);
     }
 

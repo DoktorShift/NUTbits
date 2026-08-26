@@ -6,7 +6,7 @@
 
 **[Requirements](#requirements) · [Bare Metal](#bare-metal) · [Docker](#docker) · [LNbits](#connect-to-lnbits) · [Funding](#funding-your-wallet) · [Upgrading](#upgrading)**
 
-Get NUTbits running on your local machine — bare metal or Docker. Covers installation, first connection to LNbits, and funding your wallet.
+Get NUTbits running on your local machine - bare metal or Docker. Covers installation, first connection to LNbits, and funding your wallet.
 
 ## Requirements
 
@@ -28,7 +28,7 @@ npm install
 cp .env.example .env
 ```
 
-Edit `.env` — only two values are required:
+Edit `.env` - only two values are required:
 
 ```bash
 NUTBITS_MINT_URL=https://your-mint.example.com
@@ -113,7 +113,7 @@ The GUI talks to the local backend and bootstraps the API token automatically fo
 git clone https://github.com/DoktorShift/nutbits.git
 cd nutbits
 cp .env.example .env
-# Edit .env — set NUTBITS_MINT_URL and NUTBITS_STATE_PASSPHRASE
+# Edit .env - set NUTBITS_MINT_URL and NUTBITS_STATE_PASSPHRASE
 docker compose up -d
 ```
 
@@ -196,8 +196,8 @@ Your state is preserved across upgrades. For storage backend migration, see [DAT
 
 ## Related
 
-- [DEPLOY.md](DEPLOY.md) — VPS deployment with HTTPS (Caddy)
-- [SERVICE.md](SERVICE.md) — 24/7 backend service setup with launchd and systemd
-- [CLI.md](CLI.md) — full CLI command reference
-- [DATABASE.md](DATABASE.md) — storage backends (file, SQLite, MySQL)
-- [BACKUP.md](BACKUP.md) — backup and recovery procedures
+- [DEPLOY.md](DEPLOY.md) - VPS deployment with HTTPS (Caddy)
+- [SERVICE.md](SERVICE.md) - 24/7 backend service setup with launchd and systemd
+- [CLI.md](CLI.md) - full CLI command reference
+- [DATABASE.md](DATABASE.md) - storage backends (file, SQLite, MySQL)
+- [BACKUP.md](BACKUP.md) - backup and recovery procedures

@@ -186,6 +186,6 @@ node decrypt_state.js "your-passphrase"
 
 ## Related
 
-- [STATE.md](STATE.md) — encrypted state file format and manual decryption
-- [DATABASE.md](DATABASE.md) — storage backends (file, SQLite, MySQL)
-- [INSTALL.md](INSTALL.md) — getting NUTbits up and running
+- [STATE.md](STATE.md) - encrypted state file format and manual decryption
+- [DATABASE.md](DATABASE.md) - storage backends (file, SQLite, MySQL)
+- [INSTALL.md](INSTALL.md) - getting NUTbits up and running

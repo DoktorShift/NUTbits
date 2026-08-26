@@ -71,7 +71,7 @@ When decrypted, the state is a JSON object:
 | `nwc_info.*.service_fee_ppm` | Per-connection service fee rate | Falls back to global config |
 | `nwc_info.*.max_daily_sats` | Per-connection daily spending limit | Falls back to global config |
 | `dailySpend` | Per-connection daily spend counters | Resets naturally at midnight |
-| `reservations` | Funds committed to payments in flight (see `ledger.js`) | The commitment is forgotten — a payment interrupted by a crash would free funds that may already have been spent. Present only while a payment is unresolved; normally empty. |
+| `reservations` | Funds committed to payments in flight (see `ledger.js`) | The commitment is forgotten - a payment interrupted by a crash would free funds that may already have been spent. Present only while a payment is unresolved; normally empty. |
 | `activeMintUrl` | Which mint is currently active | Defaults to first configured mint |
 
 ## Encryption Format

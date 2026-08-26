@@ -8,7 +8,7 @@ import bolt11Lib from 'bolt11';
 import fs from 'node:fs';
 import dns from 'node:dns/promises';
 
-// ── SSRF protection — reject private/internal IPs ──────────────────────────
+// ── SSRF protection - reject private/internal IPs ──────────────────────────
 
 async function assertPublicHost(hostname) {
     var addrs;
@@ -24,7 +24,7 @@ async function assertPublicHost(hostname) {
 
 function isPrivateIp(ip) {
     var parts = ip.split('.').map(Number);
-    if (parts.length !== 4) return true; // not IPv4 — block by default
+    if (parts.length !== 4) return true; // not IPv4 - block by default
     // 10.0.0.0/8
     if (parts[0] === 10) return true;
     // 172.16.0.0/12
@@ -58,7 +58,7 @@ async function validateAndResolveLud16(lud16) {
     }
     // Resolve via LNURL-pay (LUD-16) to verify the address actually works
     var [name, domain] = normalized.split('@');
-    // SSRF check — reject private/internal IPs before making outbound request
+    // SSRF check - reject private/internal IPs before making outbound request
     await assertPublicHost(domain);
     var lnurlPayUrl = `https://${domain}/.well-known/lnurlp/${name}`;
     try {
@@ -1403,7 +1403,7 @@ export function registerHandlers(router, ctx) {
 
     // ── GET /api/v1/logs ─────────────────────────────────────────────
 
-    // Log buffer — per-level ring buffers to prevent one noisy level from evicting others
+    // Log buffer - per-level ring buffers to prevent one noisy level from evicting others
     if (!ctx._logBuffers) {
         var MAX_PER_LEVEL = 150;
         ctx._logBuffers = { error: [], warn: [], info: [], debug: [] };
@@ -1478,7 +1478,7 @@ function persistToEnv(key, value) {
 
 function csvEscape(val) {
     var s = String(val);
-    // Prevent formula injection — prefix dangerous first characters
+    // Prevent formula injection - prefix dangerous first characters
     if (s.length > 0 && '=+-@'.includes(s[0])) s = "'" + s;
     if (s.includes(',') || s.includes('"') || s.includes('\n')) {
         return '"' + s.replace(/"/g, '""') + '"';

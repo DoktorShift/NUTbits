@@ -30,7 +30,7 @@ const connectionList = computed(() => {
   return []
 })
 
-// Create modal — phased: 'select' (app grid) → 'configure' (form) → 'finalize' (QR + instructions)
+// Create modal - phased: 'select' (app grid) → 'configure' (form) → 'finalize' (QR + instructions)
 const showCreateModal = ref(false)
 const createPhase = ref('select')    // 'select' | 'configure' | 'finalize'
 const selectedWizardApp = ref(null)  // catalog app entry or null

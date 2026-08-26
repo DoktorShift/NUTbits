@@ -21,7 +21,7 @@ var fmtUptime = ms => {
 };
 
 var fmtTime = ts => {
-    if (!ts) return `${c.dim}—${c.reset}`;
+    if (!ts) return `${c.dim}-${c.reset}`;
     var diff = Math.floor((Date.now() - ts) / 1000);
     if (diff < 0) return 'just now';
     if (diff < 60) return `${diff}s ago`;
@@ -238,7 +238,7 @@ export async function connectionsPanel(client) {
             .filter((v, i, a) => a.indexOf(v) === i)
             .filter(Boolean);
 
-        var label = conn.label || '—';
+        var label = conn.label || '-';
         var tag = conn.dedicated ? ` ${c.dim}[dedicated]${c.reset}` : '';
         lines.push(`  ${c.purple}${c.bold}#${conn.id}${c.reset}  ${c.white}${c.bold}${label}${c.reset}${tag}`);
         lines.push(`     ${perms.join(`${c.dim} | ${c.reset}`)}`);
@@ -279,7 +279,7 @@ export async function historyPanel(client) {
     var mintTxs = d.transactions.filter(tx => tx.connection_label === 'API');
 
     var renderTxRow = (tx) => {
-        var time = tx.created_at ? fmtTime(tx.created_at * 1000) : '—';
+        var time = tx.created_at ? fmtTime(tx.created_at * 1000) : '-';
         var arrow = tx.type === 'incoming' ? `${c.green}← in${c.reset}` : `${c.red}→ out${c.reset}`;
         var amt = fmtSats(Math.floor((tx.amount || 0) / 1000));
         var status = tx.settled_at ? `${c.green}settled${c.reset}`
@@ -298,7 +298,7 @@ export async function historyPanel(client) {
         lines.push(`  ${c.muted}${'Time'.padEnd(12)}${'Type'.padEnd(8)}${'Amount'.padEnd(16)}${'Status'.padEnd(10)}${'Via'}${c.reset}`);
         for (var tx of nwcTxs.slice(0, 10)) {
             var row = renderTxRow(tx);
-            var via = `  ${c.blue}${(tx.connection_label || '—').slice(0, 12)}${c.reset}`;
+            var via = `  ${c.blue}${(tx.connection_label || '-').slice(0, 12)}${c.reset}`;
             lines.push(`${row}${via}`);
         }
         if (nwcTxs.length > 10) {
@@ -836,7 +836,7 @@ export async function fundPanel(client) {
     lines.push(title('Fund Connection', null, c.green));
     lines.push('');
     lines.push(`  Add sats from your main wallet to a dedicated connection.`);
-    lines.push(`  Only ${c.white}dedicated${c.reset} connections can be funded — they hold`);
+    lines.push(`  Only ${c.white}dedicated${c.reset} connections can be funded - they hold`);
     lines.push(`  their own isolated balance, separate from the main wallet.`);
     lines.push('');
 
@@ -858,7 +858,7 @@ export async function fundPanel(client) {
             lines.push(`  ${c.dim}No dedicated connections found.${c.reset}`);
             if (shared.length > 0) {
                 lines.push('');
-                lines.push(`  ${c.muted}You have ${c.white}${shared.length} shared${c.reset}${c.muted} connection(s) — these use the${c.reset}`);
+                lines.push(`  ${c.muted}You have ${c.white}${shared.length} shared${c.reset}${c.muted} connection(s) - these use the${c.reset}`);
                 lines.push(`  ${c.muted}main wallet balance directly and don't need funding.${c.reset}`);
             }
             lines.push('');
@@ -913,7 +913,7 @@ export async function withdrawPanel(client) {
             lines.push(`  ${c.dim}No dedicated connections found.${c.reset}`);
             if (shared.length > 0) {
                 lines.push('');
-                lines.push(`  ${c.muted}You have ${c.white}${shared.length} shared${c.reset}${c.muted} connection(s) — these use the${c.reset}`);
+                lines.push(`  ${c.muted}You have ${c.white}${shared.length} shared${c.reset}${c.muted} connection(s) - these use the${c.reset}`);
                 lines.push(`  ${c.muted}main wallet balance directly and don't need withdrawing.${c.reset}`);
             }
             lines.push('');

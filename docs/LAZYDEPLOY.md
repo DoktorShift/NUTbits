@@ -16,7 +16,7 @@ npm run setup
 npm start
 ```
 
-After `npm link`, the `nutbits` command is available globally — run `nutbits` to launch the TUI.
+After `npm link`, the `nutbits` command is available globally - run `nutbits` to launch the TUI.
 
 The wizard asks for your mint URL and passphrase, writes `.env`, and installs the SQLite driver if needed. Done.
 
@@ -47,10 +47,10 @@ loginctl enable-linger "$USER"
 When the wizard asks **Deploy Mode**, choose `2) VPS`. It will:
 - Ask for your mint URL (adds `https://` if you forget it)
 - Ask for an encryption passphrase (with confirmation)
-- Suggest good NWC relays — confirm or enter your own (adds `wss://` if you forget it)
+- Suggest good NWC relays - confirm or enter your own (adds `wss://` if you forget it)
 - Choose storage backend (SQLite recommended, driver installed automatically)
 - Generate a random API token for the browser GUI
-- Show a **summary** of everything before writing — confirm or redo
+- Show a **summary** of everything before writing - confirm or redo
 - Write a complete `.env` (permissions 600, old one backed up)
 - Optionally generate a Caddyfile for your domain
 
