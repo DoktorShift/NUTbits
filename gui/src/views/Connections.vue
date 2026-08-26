@@ -62,6 +62,20 @@ const fundMode = ref('fund') // 'fund' or 'withdraw'
 // unallocated - the server refuses anything above it.
 const fundExceedsPool = computed(() => fundMode.value === 'fund' && Number(fundAmount.value) > balanceStore.spendable_sats)
 
+// A connection's allocation is not necessarily withdrawable: sats committed to
+// a payment still in flight are refused by the server. The API reports the
+// exact figure per connection; fall back to the allocation on an older one.
+const withdrawableSats = computed(() => {
+  if (!fundTarget.value) return 0
+  const msat = fundTarget.value.withdrawable_msat ?? fundTarget.value.dedicated_balance_msat ?? 0
+  return Math.floor(msat / 1000)
+})
+const lockedSats = computed(() => {
+  if (!fundTarget.value) return 0
+  return Math.max(0, Math.floor((fundTarget.value.dedicated_balance_msat || 0) / 1000) - withdrawableSats.value)
+})
+const withdrawExceedsFree = computed(() => fundMode.value === 'withdraw' && Number(fundAmount.value) > withdrawableSats.value)
+
 // Export modal
 const showExportModal = ref(false)
 const exportData = ref(null)
@@ -225,8 +239,11 @@ async function withdrawAll() {
   if (!fundTarget.value) return
   funding.value = true
   try {
-    await connectionsStore.withdraw(fundTarget.value.app_pubkey, 0)
-    addToast('All funds withdrawn', 'success')
+    // "All" means all that is free - sats committed to a payment in flight
+    // stay put, so report what actually moved rather than implying it emptied.
+    const result = await connectionsStore.withdraw(fundTarget.value.app_pubkey, 0)
+    const moved = result?.withdrawn_sats
+    addToast(moved === undefined ? 'Funds withdrawn' : `${moved.toLocaleString('en-US')} sats withdrawn`, 'success')
     balanceStore.fetch()
     showFundModal.value = false
   } catch (err) {
@@ -717,9 +734,18 @@ onMounted(() => {
           <span class="text-nutbits-400">Dedicated balance</span>
           <span class="text-nutbits-100 font-medium tabular-nums">{{ Math.floor((fundTarget.dedicated_balance_msat || 0) / 1000).toLocaleString('en-US') }} sats</span>
         </div>
-        <div class="flex items-center justify-between text-sm">
+        <div v-if="fundMode === 'fund'" class="flex items-center justify-between text-sm">
           <span class="text-nutbits-400">Free pool</span>
           <span class="font-medium tabular-nums" :class="fundExceedsPool ? 'text-red-400' : 'text-nutbits-100'">{{ balanceStore.formattedSpendable }} sats</span>
+        </div>
+        <div v-else class="flex items-center justify-between text-sm">
+          <span class="text-nutbits-400">Withdrawable</span>
+          <span class="font-medium tabular-nums" :class="withdrawExceedsFree ? 'text-red-400' : 'text-nutbits-100'">{{ withdrawableSats.toLocaleString('en-US') }} sats</span>
+        </div>
+        <div v-if="fundMode === 'withdraw' && lockedSats > 0" class="bg-nutbits-800/60 rounded-lg px-3 py-2">
+          <p class="text-[10px] text-nutbits-400 leading-snug">
+            {{ lockedSats.toLocaleString('en-US') }} sats are committed to a payment still in flight and cannot be withdrawn yet.
+          </p>
         </div>
 
         <!-- Mode toggle -->
@@ -755,7 +781,7 @@ onMounted(() => {
         </div>
 
         <div class="flex justify-between items-center pt-2">
-          <button v-if="fundMode === 'withdraw' && (fundTarget.dedicated_balance_msat || 0) > 0"
+          <button v-if="fundMode === 'withdraw' && withdrawableSats > 0"
             class="text-nutbits-400 hover:text-nutbits-200 text-xs transition-colors"
             @click="withdrawAll"
             :disabled="funding"
@@ -771,7 +797,7 @@ onMounted(() => {
             <button
               class="font-medium rounded-lg px-4 py-2.5 transition-all disabled:opacity-50"
               :class="fundMode === 'fund' ? 'bg-emerald-500 hover:bg-emerald-600 text-white' : 'bg-amber-500 hover:bg-amber-600 text-nutbits-950'"
-              :disabled="funding || !fundAmount || fundAmount <= 0 || fundExceedsPool"
+              :disabled="funding || !fundAmount || fundAmount <= 0 || fundExceedsPool || withdrawExceedsFree"
               @click="submitFund"
             >{{ funding ? 'Processing...' : (fundMode === 'fund' ? 'Fund' : 'Withdraw') }}</button>
           </div>

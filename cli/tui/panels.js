@@ -891,8 +891,18 @@ export async function withdrawPanel(client) {
             lines.push(`  ${c.muted}Connections with balance:${c.reset}`);
             lines.push('');
             for (var conn of withBalance) {
+                // The allocation is not necessarily withdrawable: sats committed
+                // to a payment in flight are refused by the server. Show what can
+                // actually leave, and name the difference rather than hiding it.
                 var bal = Math.floor((conn.dedicated_balance_msat || 0) / 1000);
-                lines.push(`    ${c.purple}#${conn.id}${c.reset}  ${c.white}${conn.label}${c.reset}  ${c.yellow}${bal.toLocaleString()} sats${c.reset}`);
+                var freeMsat = conn.withdrawable_msat === undefined || conn.withdrawable_msat === null
+                    ? (conn.dedicated_balance_msat || 0)
+                    : conn.withdrawable_msat;
+                var free = Math.floor(freeMsat / 1000);
+                var locked = Math.max(0, bal - free);
+                var row = `    ${c.purple}#${conn.id}${c.reset}  ${c.white}${conn.label}${c.reset}  ${c.yellow}${free.toLocaleString()} sats${c.reset}`;
+                if (locked > 0) row += `  ${c.dim}(${locked.toLocaleString()} locked)${c.reset}`;
+                lines.push(row);
             }
             lines.push('');
             lines.push(`  ${c.green}${c.bold}Press Enter to withdraw${c.reset}`);
