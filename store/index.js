@@ -42,6 +42,16 @@ export async function createStore(config, logger) {
 // ── Audit Logging Wrapper ─────────────────────────────────────────────────
 // Wraps proof-mutating and connection-mutating store operations with
 // structured audit logs so balance changes are always traceable.
+//
+// NOT wrapped: setReservation / deleteReservation. Every reservation
+// transition is already narrated by ledger.js - reserved, settled, released,
+// held, resolved, restored - each with the connection, the amount and, for a
+// hold, the reason. A store-level line would be a second, poorer entry for the
+// same event (it cannot tell a settle from a release; both are a delete), and
+// reservations turn over twice per payment. The same reasoning already keeps
+// routine `balance` updates out of the connection audit line below. The rule
+// is that the ledger is the auditable narrator for allocations; the store is
+// only where the record lands.
 
 function wrapWithAudit(store, log) {
     var orig = {

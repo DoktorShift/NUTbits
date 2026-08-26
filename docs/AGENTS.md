@@ -153,9 +153,13 @@ the ONLY code permitted to write `dedicated_balance_msat`. It holds:
 - **The pool spans every configured mint**, so the figure survives a failover.
   Whether a payment can be melted *right now* is a separate check inside
   `payInvoice`, against the active mint.
-- **Reservations live in memory.** A crash mid-payment loses them; the durable
-  signal is the transaction record, written before the melt, and boot reports
-  any outgoing payment with no recorded outcome.
+- **Reservations are durable.** `reserve` writes the record before the payment
+  may proceed; only `settle`, `release` and `resolveHold` remove it. Anything
+  still in the store at boot is an outcome nobody ever learned, so
+  `await ledger.restore()` brings it back HELD and an operator clears it via
+  `POST /api/v1/ledger/holds/:id/resolve`. Freeing it automatically would hand
+  back funds that may already have left. Boot reports this alongside the
+  transaction scan, as one item, because they are usually the same payment.
 
 ## API endpoints
 
