@@ -2,6 +2,7 @@
 // Registers all routes on the router with service context bound
 
 import { sumProofs } from '@cashu/cashu-ts';
+import { createKeyedMutex } from '../../lib/mutex.js';
 import { validateLightningAddress, fetchPayRequest, requestLnurlInvoice } from 'nostr-core';
 import bolt11Lib from 'bolt11';
 import fs from 'node:fs';
@@ -103,6 +104,11 @@ function redactLogData(data, depth = 0) {
     }
     return clean;
 }
+
+// Serializes operator payments per invoice. Two requests for the same invoice
+// would both attempt it - the second failing at the mint - and both write the
+// same tx record, so the loser's error overwrote the winner's preimage.
+var withApiInvoiceLock = createKeyedMutex();
 
 // Build a current NWC string from connection parts, always reflecting latest lud16 and relays
 function buildNwcString(info, relays) {
@@ -259,7 +265,12 @@ export function registerHandlers(router, ctx) {
         return {
             pool_sats: Math.floor(snap.pool_msat / 1000),
             allocated_sats: Math.floor(snap.allocated_msat / 1000),
+            // reserved_sats is what is withheld from the SHARED pot, so that
+            // pool - allocated - reserved = spendable holds. committed_sats is
+            // every payment in flight, including those coming out of a
+            // connection's own allocation.
             reserved_sats: Math.ceil(snap.reserved_msat / 1000),
+            committed_sats: Math.ceil(snap.all_reserved_msat / 1000),
             spendable_sats: Math.floor(snap.spendable_msat / 1000),
             in_flight: snap.in_flight.map(r => ({
                 id: r.id,
@@ -287,6 +298,7 @@ export function registerHandlers(router, ctx) {
         if (body.settled && body.spent_sats !== undefined) {
             var spentSats = Number(body.spent_sats);
             if (!Number.isFinite(spentSats) || spentSats < 0) throw apiError(400, 'spent_sats must be a non-negative number');
+            if (spentSats > 2_100_000_000_000_000) throw apiError(400, 'spent_sats exceeds maximum (21M BTC)');
             spentMsat = Math.floor(spentSats) * 1000;
         }
 
@@ -355,6 +367,9 @@ export function registerHandlers(router, ctx) {
         var targetId = query.id || null;
         var list = [];
         var idx = 1;
+        // Same live figures as /api/v1/connections - the stored `balance` field
+        // only ever tracked anything on the file backend, and by aliasing.
+        var exportSnap = await ledger.snapshot();
         for (var [pk, info] of Object.entries(all)) {
             if (pk === '__api__') continue;
             if (info.revoked && !includeRevoked) { idx++; continue; }
@@ -366,7 +381,10 @@ export function registerHandlers(router, ctx) {
                 label: info.label || `connection-${idx}`,
                 nwc_string: buildNwcString(info, config.relays),
                 permissions: info.permissions || [],
-                balance_msat: info.balance || 0,
+                balance_msat: info.dedicated ? (info.dedicated_balance_msat || 0) : exportSnap.spendable_msat,
+                withdrawable_msat: info.dedicated
+                    ? Math.max(0, (Number(info.dedicated_balance_msat) || 0) - (exportSnap.reserved_by_connection[pk] || 0))
+                    : null,
                 tx_count: txCount,
                 relay: info.relay,
                 mint: info.mymint,
@@ -1195,6 +1213,23 @@ export function registerHandlers(router, ctx) {
         var pmthash = decoded.tags?.find(t => t.tagName === 'payment_hash')?.data || 'pay_' + Date.now();
         var description = decoded.tags?.find(t => t.tagName === 'description')?.data || '';
 
+        return withApiInvoiceLock(pmthash, () => payOnce());
+
+        async function payOnce() {
+        // Already settled? Return the recorded result rather than paying twice.
+        var existing = await store.getTx('__api__', pmthash);
+        if (existing?.paid) {
+            return {
+                success: true,
+                preimage: existing.preimage || null,
+                fees_paid: existing.fees_paid || 0,
+                amount_sats: amountSats,
+                service_fee_sats: serviceFee,
+                balance_sats: await nutbits.getBalance(),
+                already_paid: true,
+            };
+        }
+
         // The operator spends from the SHARED pot - the pool minus every
         // dedicated allocation and every payment in flight. It previously
         // compared against the raw pool, which let a CLI or GUI payment spend
@@ -1256,6 +1291,7 @@ export function registerHandlers(router, ctx) {
         };
         if (resolvedFromLud16) response.lud16 = body.invoice.trim().toLowerCase();
         return response;
+        }
     });
 
     // ── POST /api/v1/receive ─────────────────────────────────────────

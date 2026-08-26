@@ -209,6 +209,28 @@ describe('reservation lifecycle', () => {
         await rejects(ledger.resolveHold(9999, true), 'NOT_FOUND');
     });
 
+    test('resolveHold validates before releasing, so a bad amount cannot free the funds', async () => {
+        var { ledger, connections } = setup({
+            poolSats: 10_000,
+            connections: { alice: dedicatedConn(1000) },
+        });
+
+        var id = await ledger.reserve('alice', 300 * 1000);
+        await ledger.hold(id, 'timeout');
+
+        // An absurd amount reaches here from the API. Refusing it must leave the
+        // reservation intact - releasing it without a debit would hand alice
+        // back money a settled payment had already spent.
+        await rejects(ledger.resolveHold(id, true, Number.MAX_SAFE_INTEGER + 10), 'INVALID_AMOUNT');
+
+        var snap = await ledger.snapshot();
+        assert.equal(snap.held_count, 1, 'still held, still resolvable');
+        assert.equal(connections.alice.dedicated_balance_msat, 1000 * 1000);
+
+        await ledger.resolveHold(id, true, 300 * 1000);
+        assert.equal(sats(connections.alice.dedicated_balance_msat), 700);
+    });
+
     test('settling an unknown reservation is a no-op, not a crash', async () => {
         var { ledger, log } = setup({ poolSats: 1000, connections: { alice: dedicatedConn(100) } });
         await ledger.settle(4242, 1000);

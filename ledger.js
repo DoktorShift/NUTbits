@@ -73,10 +73,15 @@ var assertMsat = (value, label) => {
     return value;
 };
 
-// Throw values are not guaranteed to be Errors.
+// Throw values are not guaranteed to be Errors, and their messages are not
+// guaranteed to be small - a held reservation keeps its reason in memory and
+// serves it over the API, so it is truncated rather than trusted.
+var MAX_REASON_LENGTH = 300;
 var errorText = e => {
-    if (e && typeof e.message === 'string' && e.message) return e.message;
-    try { return String(e); } catch (_) { return 'unknown error'; }
+    var text;
+    if (e && typeof e.message === 'string' && e.message) text = e.message;
+    else { try { text = String(e); } catch (_) { text = 'unknown error'; } }
+    return text.length > MAX_REASON_LENGTH ? text.slice(0, MAX_REASON_LENGTH) + '...' : text;
 };
 
 var mask = pubkey => (typeof pubkey === 'string' && pubkey.length > 8 ? pubkey.slice(0, 8) + '...' : String(pubkey));
@@ -329,7 +334,7 @@ export function createLedger({ store, config, log, getConnections, listMints }) 
         var reservation = reservations.get(id);
         if (!reservation) return;
         reservation.held = true;
-        reservation.reason = String(reason || 'unknown');
+        reservation.reason = errorText(reason || 'unknown');
         log.error('LEDGER: payment outcome unknown, funds stay committed', {
             id,
             pubkey: reservation.pubkey ? mask(reservation.pubkey) : 'shared',
@@ -347,9 +352,14 @@ export function createLedger({ store, config, log, getConnections, listMints }) 
         var reservation = reservations.get(id);
         if (!reservation) throw new LedgerError('NOT_FOUND', `no reservation ${id}`);
         if (!reservation.held) throw new LedgerError('NOT_HELD', `reservation ${id} is still in flight`);
+
+        // Validate BEFORE releasing. Throwing after the delete would free the
+        // funds without debiting them - so a bad amount on a payment that DID
+        // settle would hand the connection back money it had already spent.
+        var spent = actualMsat === undefined ? reservation.netMsat : assertMsat(actualMsat, 'actualMsat');
+
         reservations.delete(id);
         if (settled) {
-            var spent = actualMsat === undefined ? reservation.netMsat : assertMsat(actualMsat, 'actualMsat');
             if (reservation.pubkey) await debit(reservation.pubkey, spent);
             log.warn('LEDGER: held reservation resolved as settled', { id, sats: Math.floor(spent / 1000) });
             return { settled: true, spentMsat: spent };

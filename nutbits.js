@@ -380,6 +380,11 @@ var withPaymentLock = createKeyedMutex();
 // credits an allocation - so two of them racing could credit twice.
 var withQuoteLock = createKeyedMutex();
 
+// Serializes pay_invoice per (connection, invoice). Event deduplication keys on
+// the Nostr event id, so two DIFFERENT events asking to pay the SAME invoice
+// were never serialized against each other.
+var withInvoiceLock = createKeyedMutex();
+
 // Fields a caller may set on a connection at creation time. Anything not
 // listed here is owned by createNWCconnection itself (keys, NWC string,
 // tx history) or by the ledger (dedicated_balance_msat after creation).
@@ -1132,159 +1137,167 @@ var nutbits = {
                     var pmthash = getInvoicePmthash(invoice);
                     var invoice_amt = decodedInvoice.satoshis;
 
-                    // Reject duplicate payment for same invoice
-                    if (state.tx_history[pmthash]?.paid) {
-                        return await sendNWCResponse(state,
-                            nwcResult(command.method, { preimage: state.tx_history[pmthash].preimage, fees_paid: state.tx_history[pmthash].fees_paid || 0 }),
-                            event.pubkey, event.id, evtAppPubkey);
-                    }
+                    // Serialized per (connection, invoice). Two events for the SAME
+                    // invoice used to race: both passed the duplicate check below,
+                    // both paid, and the loser then wrote its err_msg onto the
+                    // winner's record - which getTxState reads before settled_at,
+                    // so a successful payment reported itself as failed. Serialized,
+                    // the second request simply returns the first one's preimage.
+                    return await withInvoiceLock(evtAppPubkey + ':' + pmthash, async () => {
+                        // Reject duplicate payment for same invoice
+                        if (state.tx_history[pmthash]?.paid) {
+                            return await sendNWCResponse(state,
+                                nwcResult(command.method, { preimage: state.tx_history[pmthash].preimage, fees_paid: state.tx_history[pmthash].fees_paid || 0 }),
+                                event.pubkey, event.id, evtAppPubkey);
+                        }
 
-                    // Store tx
-                    state.tx_history[pmthash] = {
-                        type: 'outgoing',
-                        invoice,
-                        description: getInvoiceDescription(invoice),
-                        description_hash: getInvoiceDeschash(invoice),
-                        preimage: '',
-                        payment_hash: pmthash,
-                        amount: Number(decodedInvoice.millisatoshis),
-                        fees_paid: 0,
-                        created_at: decodedInvoice.timestamp,
-                        expires_at: decodedInvoice.timeExpireDate,
-                        settled_at: null,
-                        paid: false,
-                        metadata: {},
-                    };
+                        // Store tx
+                        state.tx_history[pmthash] = {
+                            type: 'outgoing',
+                            invoice,
+                            description: getInvoiceDescription(invoice),
+                            description_hash: getInvoiceDeschash(invoice),
+                            preimage: '',
+                            payment_hash: pmthash,
+                            amount: Number(decodedInvoice.millisatoshis),
+                            fees_paid: 0,
+                            created_at: decodedInvoice.timestamp,
+                            expires_at: decodedInvoice.timeExpireDate,
+                            settled_at: null,
+                            paid: false,
+                            metadata: {},
+                        };
 
-                    await store.setTx(evtAppPubkey, pmthash, state.tx_history[pmthash]);
+                        await store.setTx(evtAppPubkey, pmthash, state.tx_history[pmthash]);
 
-                    if (!invoice_amt) {
-                        state.tx_history[pmthash].err_msg = 'amountless invoices not supported';
-                        await store.updateTx(evtAppPubkey, pmthash, { err_msg: state.tx_history[pmthash].err_msg });
-                        return await sendNWCResponse(state,
-                            nwcError(command.method, 'NOT_IMPLEMENTED', 'amountless invoices not supported'),
-                            event.pubkey, event.id, evtAppPubkey);
-                    }
+                        if (!invoice_amt) {
+                            state.tx_history[pmthash].err_msg = 'amountless invoices not supported';
+                            await store.updateTx(evtAppPubkey, pmthash, { err_msg: state.tx_history[pmthash].err_msg });
+                            return await sendNWCResponse(state,
+                                nwcError(command.method, 'NOT_IMPLEMENTED', 'amountless invoices not supported'),
+                                event.pubkey, event.id, evtAppPubkey);
+                        }
 
-                    // Spend limits - enforce both global AND per-connection limits (stricter wins)
-                    var effectiveMaxPayment = config.maxPaymentSats || 0;
-                    var connMaxPayment = state.max_payment_sats || 0;
-                    if (connMaxPayment && (!effectiveMaxPayment || connMaxPayment < effectiveMaxPayment)) effectiveMaxPayment = connMaxPayment;
-                    if (effectiveMaxPayment && invoice_amt > effectiveMaxPayment) {
-                        var quotaMsg = `exceeds per-payment limit of ${effectiveMaxPayment} sats`;
-                        state.tx_history[pmthash].err_msg = quotaMsg;
-                        await store.updateTx(evtAppPubkey, pmthash, { err_msg: quotaMsg });
-                        return await sendNWCResponse(state,
-                            nwcError(command.method, 'QUOTA_EXCEEDED', quotaMsg),
-                            event.pubkey, event.id, evtAppPubkey);
-                    }
+                        // Spend limits - enforce both global AND per-connection limits (stricter wins)
+                        var effectiveMaxPayment = config.maxPaymentSats || 0;
+                        var connMaxPayment = state.max_payment_sats || 0;
+                        if (connMaxPayment && (!effectiveMaxPayment || connMaxPayment < effectiveMaxPayment)) effectiveMaxPayment = connMaxPayment;
+                        if (effectiveMaxPayment && invoice_amt > effectiveMaxPayment) {
+                            var quotaMsg = `exceeds per-payment limit of ${effectiveMaxPayment} sats`;
+                            state.tx_history[pmthash].err_msg = quotaMsg;
+                            await store.updateTx(evtAppPubkey, pmthash, { err_msg: quotaMsg });
+                            return await sendNWCResponse(state,
+                                nwcError(command.method, 'QUOTA_EXCEEDED', quotaMsg),
+                                event.pubkey, event.id, evtAppPubkey);
+                        }
 
-                    var effectiveDailyLimit = config.dailyLimitSats || 0;
-                    var connDailyLimit = state.max_daily_sats || 0;
-                    if (connDailyLimit && (!effectiveDailyLimit || connDailyLimit < effectiveDailyLimit)) effectiveDailyLimit = connDailyLimit;
-                    if (effectiveDailyLimit && ((await getDailySpend(evtAppPubkey)) + invoice_amt) > effectiveDailyLimit) {
-                        var dailyMsg = `exceeds daily limit of ${effectiveDailyLimit} sats`;
-                        state.tx_history[pmthash].err_msg = dailyMsg;
-                        await store.updateTx(evtAppPubkey, pmthash, { err_msg: dailyMsg });
-                        return await sendNWCResponse(state,
-                            nwcError(command.method, 'QUOTA_EXCEEDED', dailyMsg),
-                            event.pubkey, event.id, evtAppPubkey);
-                    }
+                        var effectiveDailyLimit = config.dailyLimitSats || 0;
+                        var connDailyLimit = state.max_daily_sats || 0;
+                        if (connDailyLimit && (!effectiveDailyLimit || connDailyLimit < effectiveDailyLimit)) effectiveDailyLimit = connDailyLimit;
+                        if (effectiveDailyLimit && ((await getDailySpend(evtAppPubkey)) + invoice_amt) > effectiveDailyLimit) {
+                            var dailyMsg = `exceeds daily limit of ${effectiveDailyLimit} sats`;
+                            state.tx_history[pmthash].err_msg = dailyMsg;
+                            await store.updateTx(evtAppPubkey, pmthash, { err_msg: dailyMsg });
+                            return await sendNWCResponse(state,
+                                nwcError(command.method, 'QUOTA_EXCEEDED', dailyMsg),
+                                event.pubkey, event.id, evtAppPubkey);
+                        }
 
-                    // Service fee (outgoing only - 0 by default)
-                    var serviceFee = calcServiceFee(invoice_amt, state);
-                    var totalNeededWithFee = invoice_amt + serviceFee;
+                        // Service fee (outgoing only - 0 by default)
+                        var serviceFee = calcServiceFee(invoice_amt, state);
+                        var totalNeededWithFee = invoice_amt + serviceFee;
 
-                    var serviceFeeMsat = serviceFee * 1000;
+                        var serviceFeeMsat = serviceFee * 1000;
 
-                    // Commit the funds BEFORE paying, and settle against what was
-                    // actually spent once the mint has answered. Reserving up
-                    // front is what stops two payments from both passing a check
-                    // and both going out; the ledger also decides whether this
-                    // connection spends from its own allocation or the shared
-                    // pot, applies the fee reserve, and refuses anything already
-                    // committed to a payment still in flight.
-                    var result;
-                    try {
-                        result = await ledger.withReservation(evtAppPubkey, totalNeededWithFee * 1000, async committedMsat => {
-                            // The service fee never leaves the proof pool, so it is
-                            // not part of what the melt itself may cost.
-                            var paid = await nutbits.payInvoice(invoice, evtAppPubkey, committedMsat - serviceFeeMsat);
-                            return {
-                                settled: paid.success ? true : paid.settled,
-                                spentMsat: paid.success ? (paid.spent_msat || 0) + serviceFeeMsat : 0,
-                                value: paid,
-                            };
+                        // Commit the funds BEFORE paying, and settle against what was
+                        // actually spent once the mint has answered. Reserving up
+                        // front is what stops two payments from both passing a check
+                        // and both going out; the ledger also decides whether this
+                        // connection spends from its own allocation or the shared
+                        // pot, applies the fee reserve, and refuses anything already
+                        // committed to a payment still in flight.
+                        var result;
+                        try {
+                            result = await ledger.withReservation(evtAppPubkey, totalNeededWithFee * 1000, async committedMsat => {
+                                // The service fee never leaves the proof pool, so it is
+                                // not part of what the melt itself may cost.
+                                var paid = await nutbits.payInvoice(invoice, evtAppPubkey, committedMsat - serviceFeeMsat);
+                                return {
+                                    settled: paid.success ? true : paid.settled,
+                                    spentMsat: paid.success ? (paid.spent_msat || 0) + serviceFeeMsat : 0,
+                                    value: paid,
+                                };
+                            });
+                        } catch (e) {
+                            if (e.code !== 'INSUFFICIENT_BALANCE') throw e;
+                            // Same wording as before, composed from the ledger's
+                            // structured fields. 'pool' means the proofs are not
+                            // there right now, which is worth telling apart from an
+                            // allocation that is genuinely spent.
+                            var err_msg = e.scope === 'pool' && state.dedicated
+                                ? 'wallet proofs temporarily insufficient — try again shortly'
+                                : `insufficient balance (${Math.floor(e.availableMsat / 1000)} sats available, ${totalNeededWithFee} sats needed${serviceFee ? ` incl. ${serviceFee} service fee` : ''})`;
+                            state.tx_history[pmthash].err_msg = err_msg;
+                            await store.updateTx(evtAppPubkey, pmthash, { err_msg });
+                            return await sendNWCResponse(state,
+                                nwcError(command.method, 'INSUFFICIENT_BALANCE', err_msg),
+                                event.pubkey, event.id, evtAppPubkey);
+                        }
+
+                        if (!result.success) {
+                            state.tx_history[pmthash].err_msg = result.error;
+                            await store.updateTx(evtAppPubkey, pmthash, { err_msg: result.error });
+                            return await sendNWCResponse(state,
+                                nwcError(command.method, 'PAYMENT_FAILED', result.error),
+                                event.pubkey, event.id, evtAppPubkey);
+                        }
+
+                        // fees_paid = Lightning routing fees ONLY (from the mint)
+                        // service_fee = our operator fee, separate - never mixed
+                        var routingFees = result.fees_paid || 0;
+
+                        state.tx_history[pmthash].preimage = result.preimage;
+                        state.tx_history[pmthash].settled_at = Math.floor(Date.now() / 1000);
+                        state.tx_history[pmthash].paid = true;
+                        state.tx_history[pmthash].fees_paid = routingFees;
+                        state.tx_history[pmthash].service_fee = serviceFeeMsat;
+
+                        // A dedicated connection's allocation was already debited by
+                        // the ledger when the reservation settled. Shared connections
+                        // hold no allocation, so only their display cache is refreshed.
+                        if (!state.dedicated) {
+                            var bal = await nutbits.getBalanceMsat();
+                            state.balance = bal;
+                            await store.updateConnection(evtAppPubkey, { balance: bal });
+                        }
+
+                        await store.updateTx(evtAppPubkey, pmthash, {
+                            preimage: result.preimage,
+                            settled_at: state.tx_history[pmthash].settled_at,
+                            paid: true,
+                            fees_paid: routingFees,
+                            service_fee: serviceFeeMsat,
                         });
-                    } catch (e) {
-                        if (e.code !== 'INSUFFICIENT_BALANCE') throw e;
-                        // Same wording as before, composed from the ledger's
-                        // structured fields. 'pool' means the proofs are not
-                        // there right now, which is worth telling apart from an
-                        // allocation that is genuinely spent.
-                        var err_msg = e.scope === 'pool' && state.dedicated
-                            ? 'wallet proofs temporarily insufficient — try again shortly'
-                            : `insufficient balance (${Math.floor(e.availableMsat / 1000)} sats available, ${totalNeededWithFee} sats needed${serviceFee ? ` incl. ${serviceFee} service fee` : ''})`;
-                        state.tx_history[pmthash].err_msg = err_msg;
-                        await store.updateTx(evtAppPubkey, pmthash, { err_msg });
-                        return await sendNWCResponse(state,
-                            nwcError(command.method, 'INSUFFICIENT_BALANCE', err_msg),
-                            event.pubkey, event.id, evtAppPubkey);
-                    }
+                        await trackSpend(evtAppPubkey, invoice_amt);
 
-                    if (!result.success) {
-                        state.tx_history[pmthash].err_msg = result.error;
-                        await store.updateTx(evtAppPubkey, pmthash, { err_msg: result.error });
-                        return await sendNWCResponse(state,
-                            nwcError(command.method, 'PAYMENT_FAILED', result.error),
-                            event.pubkey, event.id, evtAppPubkey);
-                    }
+                        if (serviceFee > 0) {
+                            log.info('service fee collected', { sats: serviceFee, payment_hash: pmthash });
+                        }
 
-                    // fees_paid = Lightning routing fees ONLY (from the mint)
-                    // service_fee = our operator fee, separate - never mixed
-                    var routingFees = result.fees_paid || 0;
+                        // NIP-47 notification: payment_sent
+                        nutbits.sendNotification(evtAppPubkey, 'payment_sent', nutbits.formatTx(state.tx_history[pmthash])).catch(e =>
+                            log.debug('payment_sent notification failed', { error: e.message })
+                        );
 
-                    state.tx_history[pmthash].preimage = result.preimage;
-                    state.tx_history[pmthash].settled_at = Math.floor(Date.now() / 1000);
-                    state.tx_history[pmthash].paid = true;
-                    state.tx_history[pmthash].fees_paid = routingFees;
-                    state.tx_history[pmthash].service_fee = serviceFeeMsat;
-
-                    // A dedicated connection's allocation was already debited by
-                    // the ledger when the reservation settled. Shared connections
-                    // hold no allocation, so only their display cache is refreshed.
-                    if (!state.dedicated) {
-                        var bal = await nutbits.getBalanceMsat();
-                        state.balance = bal;
-                        await store.updateConnection(evtAppPubkey, { balance: bal });
-                    }
-
-                    await store.updateTx(evtAppPubkey, pmthash, {
-                        preimage: result.preimage,
-                        settled_at: state.tx_history[pmthash].settled_at,
-                        paid: true,
-                        fees_paid: routingFees,
-                        service_fee: serviceFeeMsat,
+                        // NWC response - fees_paid is routing only, service_fee is additional metadata
+                        // Clients that understand service_fee can display the breakdown
+                        // Clients that don't will just see the routing fees (standard NIP-47)
+                        return await sendNWCResponse(state, nwcResult('pay_invoice', {
+                            preimage: result.preimage,
+                            fees_paid: routingFees,
+                            service_fee: serviceFeeMsat,
+                        }), event.pubkey, event.id, evtAppPubkey);
                     });
-                    await trackSpend(evtAppPubkey, invoice_amt);
-
-                    if (serviceFee > 0) {
-                        log.info('service fee collected', { sats: serviceFee, payment_hash: pmthash });
-                    }
-
-                    // NIP-47 notification: payment_sent
-                    nutbits.sendNotification(evtAppPubkey, 'payment_sent', nutbits.formatTx(state.tx_history[pmthash])).catch(e =>
-                        log.debug('payment_sent notification failed', { error: e.message })
-                    );
-
-                    // NWC response - fees_paid is routing only, service_fee is additional metadata
-                    // Clients that understand service_fee can display the breakdown
-                    // Clients that don't will just see the routing fees (standard NIP-47)
-                    return await sendNWCResponse(state, nwcResult('pay_invoice', {
-                        preimage: result.preimage,
-                        fees_paid: routingFees,
-                        service_fee: serviceFeeMsat,
-                    }), event.pubkey, event.id, evtAppPubkey);
                 }
 
                 // ── Unknown method fallback ───────────────────────────
