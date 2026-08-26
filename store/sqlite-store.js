@@ -226,6 +226,12 @@ export class SqliteStore {
     }
 
     // ── Counters (NUT-13) ───────────────────────────────────────────
+    //
+    // reserveCounter is the ONLY correct way to consume counters: a
+    // getCounter + setCounter pair is a read-modify-write, and the await
+    // between the two lets a second reservation read the same cursor and
+    // derive the same blinded messages. getCounter/setCounter below are for
+    // reading and for migrations, not for advancing a live cursor.
 
     async getCounter(keysetId) {
         var row = this.#db.prepare('SELECT next_counter FROM counters WHERE keyset_id = ?').get(keysetId);
@@ -234,6 +240,32 @@ export class SqliteStore {
 
     async setCounter(keysetId, next) {
         this.#db.prepare('INSERT OR REPLACE INTO counters (keyset_id, next_counter) VALUES (?, ?)').run(keysetId, next);
+    }
+
+    // Reserve n counters and return the value the cursor had before. n is a
+    // non-negative safe integer; n === 0 must not mutate anything (that is
+    // cashu-ts peeking at the cursor). One statement, so the increment and the
+    // read of what it replaced cannot be split by anything - not another
+    // reservation here, and not another writer on the same database file.
+    async reserveCounter(keysetId, n) {
+        if (!n) return this.#db.prepare('SELECT next_counter FROM counters WHERE keyset_id = ?').get(keysetId)?.next_counter || 0;
+        var row = this.#db.prepare(
+            `INSERT INTO counters (keyset_id, next_counter) VALUES (?, ?)
+             ON CONFLICT(keyset_id) DO UPDATE SET next_counter = next_counter + ?
+             RETURNING next_counter`
+        ).get(keysetId, n, n);
+        return row.next_counter - n;
+    }
+
+    // Monotonic bump. Returns the resulting cursor, which is never lower than
+    // the one it started at.
+    async advanceCounter(keysetId, minNext) {
+        var row = this.#db.prepare(
+            `INSERT INTO counters (keyset_id, next_counter) VALUES (?, ?)
+             ON CONFLICT(keyset_id) DO UPDATE SET next_counter = MAX(next_counter, ?)
+             RETURNING next_counter`
+        ).get(keysetId, minNext, minNext);
+        return row.next_counter;
     }
 
     // ── Daily Spend Tracking ─────────────────────────────────────────
