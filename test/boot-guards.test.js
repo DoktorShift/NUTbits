@@ -88,7 +88,7 @@ describe('config validation', () => {
     var sound = () => ({
         feeReservePct: 0.01,
         maxPaymentSats: 0, dailyLimitSats: 0, serviceFeePpm: 0, serviceFeeBase: 0,
-        maxRetries: 60, checkInterval: 20, fetchTimeout: 15000,
+        maxRetries: 60, checkInterval: 20, fetchTimeout: 15000, mintTimeout: 60000,
         healthCheckInterval: 60000, failoverCooldown: 10000,
     });
 
@@ -136,12 +136,13 @@ describe('config validation', () => {
     });
 
     test('a zero or negative timing falls back to its default', () => {
-        var config = { ...sound(), checkInterval: 0, healthCheckInterval: -1, maxRetries: NaN };
+        var config = { ...sound(), checkInterval: 0, healthCheckInterval: -1, maxRetries: NaN, mintTimeout: 0 };
         var notes = validateConfig(config);
         assert.equal(config.checkInterval, 20);
         assert.equal(config.healthCheckInterval, 60000);
         assert.equal(config.maxRetries, 60);
-        assert.equal(notes.length, 3);
+        assert.equal(config.mintTimeout, 60000, 'a zero mint timeout would mean every payment times out instantly');
+        assert.equal(notes.length, 4);
     });
 
     test('0 is a valid fee reserve and stays 0', () => {

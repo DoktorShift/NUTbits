@@ -39,6 +39,15 @@ export async function run(client, args) {
     ];
 
     if (allocated > 0) lines.push(kv('Allocated', `${c.muted}${allocated.toLocaleString()} sats to dedicated connections${c.reset}`));
+
+    // A held payment is one the mint never confirmed either way. Its funds stay
+    // committed on purpose, and only an operator who has checked the mint can
+    // say which way it went - so this must be visible, not just logged.
+    var held = d.payments_held || 0;
+    if (held > 0) {
+        lines.push(kv('Held', `${c.red}${c.bold}${held} payment${held === 1 ? '' : 's'} awaiting reconciliation${c.reset}`));
+        lines.push(kv('', `${c.dim}Check the mint, then GET /api/v1/ledger${c.reset}`));
+    }
     if (d.mint.motd) lines.push('', kv('MOTD', `${c.yellow}"${d.mint.motd}"${c.reset}`));
     if (d.limits.max_payment_sats) lines.push(kv('Limit', `${d.limits.max_payment_sats.toLocaleString()} sats/payment`));
     if (d.limits.daily_limit_sats) lines.push(kv('Limit', `${d.limits.daily_limit_sats.toLocaleString()} sats/day`));

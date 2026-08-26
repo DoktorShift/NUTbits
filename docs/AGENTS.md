@@ -179,6 +179,8 @@ the ONLY code permitted to write `dedicated_balance_msat`. It holds:
 | POST | `/api/v1/config/env` | Write to .env file |
 | GET | `/api/v1/fees` | Service fee revenue tracking |
 | GET | `/api/v1/logs` | Recent log entries |
+| GET | `/api/v1/ledger` | Allocation ledger: pool, allocated, reserved, spendable, payments in flight |
+| POST | `/api/v1/ledger/holds/:id/resolve` | Settle or return a payment the mint never confirmed |
 | GET | `/api/v1/backup` | Download encrypted state backup |
 | POST | `/api/v1/restore` | Restore wallet from seed |
 

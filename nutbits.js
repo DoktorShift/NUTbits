@@ -41,6 +41,7 @@ var config = {
     maxRetries:      Number(process.env.NUTBITS_INVOICE_CHECK_MAX_RETRIES || 60),
     checkInterval:   Number(process.env.NUTBITS_INVOICE_CHECK_INTERVAL_SECS || 20),
     fetchTimeout:    Number(process.env.NUTBITS_FETCH_TIMEOUT_MS || 15000),
+    mintTimeout:     Number(process.env.NUTBITS_MINT_TIMEOUT_MS || 60000),
     maxPaymentSats:  Number(process.env.NUTBITS_MAX_PAYMENT_SATS || 0),
     dailyLimitSats:  Number(process.env.NUTBITS_DAILY_LIMIT_SATS || 0),
     healthCheckInterval: Number(process.env.NUTBITS_HEALTH_CHECK_INTERVAL_MS || 60000),
@@ -188,6 +189,25 @@ var mintManager = {
     mintCaps: new Map(),      // mintUrl -> { nut09, nut12, nut15, nut17, nut20 }
     orderedMints: [],         // validated mint URLs in priority order
     getActiveWallet: () => mintManager.wallets.get(mintManager.activeMintUrl),
+};
+
+// The per-mint payment lock is held across the melt, and nothing in cashu-ts
+// bounds that call - so a mint that accepts a connection and then stops
+// answering used to block every payment on that mint for the life of the
+// process, with each queued payment holding its reservation open behind it.
+//
+// Racing a timer does not cancel the request; it stops waiting for it. That is
+// exactly the ambiguous case the ledger already models: the funds stay
+// committed until an operator resolves them.
+var withMintTimeout = (promise, label) => {
+    var timer;
+    var timeout = new Promise((_, reject) => {
+        timer = setTimeout(
+            () => reject(Object.assign(new Error(`${label} timed out after ${config.mintTimeout}ms`), { mintTimeout: true })),
+            config.mintTimeout
+        );
+    });
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 };
 
 var isMintDownError = e => {
@@ -682,7 +702,7 @@ var nutbits = {
             // Get melt quote - use snapshotted wallet, no failover mid-payment
             var meltQuote;
             try {
-                meltQuote = await payWallet.createMeltQuoteBolt11(invoice);
+                meltQuote = await withMintTimeout(payWallet.createMeltQuoteBolt11(invoice), 'melt quote');
             } catch (e) {
                 if (isMintDownError(e) && mintManager.orderedMints.length > 1) {
                     await failoverToNextMint(payMintUrl);
@@ -744,7 +764,7 @@ var nutbits = {
             };
 
             try {
-                var meltResult = await payWallet.meltProofsBolt11(meltQuote, send);
+                var meltResult = await withMintTimeout(payWallet.meltProofsBolt11(meltQuote, send), 'melt');
                 if (meltResult.quote.state === 'PAID') {
                     if (meltResult.change && meltResult.change.length) {
                         var verifiedChange = verifyProofsDleq(meltResult.change, payWallet, payMintUrl);
@@ -778,10 +798,23 @@ var nutbits = {
                     error: `mint reported quote state: ${meltResult.quote.state}`,
                 };
             } catch (e) {
-                // A throw here is ambiguous by nature: the melt may have reached
-                // the mint before the connection failed. Proofs are restored as
-                // before - see the note on ambiguous melts in ledger.js, which
-                // keeps an equal amount committed to offset a wrong restore.
+                // On a TIMEOUT the melt is known to be in flight, so the proofs
+                // must not come back: re-adding proofs the mint is about to spend
+                // would overstate the balance and fail later payments for reasons
+                // nobody can explain. They are recoverable from the seed
+                // (NUT-13) once the operator has checked the mint.
+                if (e.mintTimeout) {
+                    log.error('CRITICAL: melt timed out with proofs in flight - NOT restoring', {
+                        mint: payMintUrl,
+                        sats: sumProofs(send),
+                        proofs: send.length,
+                        action: 'check the mint, then recover with: nutbits restore',
+                    });
+                    return { success: false, settled: null, error: e.message };
+                }
+                // Any other throw is ambiguous too, but the melt may never have
+                // been sent - proofs are restored as before, and the ledger keeps
+                // an equal amount committed to offset a wrong restore.
                 log.error('melt failed, restoring proofs', { error: e.message, stack: e.stack, name: e.name, status: e.status, code: e.code });
                 await restoreProofs(send);
                 return { success: false, settled: null, error: e.message };
