@@ -22,6 +22,7 @@ import { isRestorableNwcConnection } from './store/connection-utils.js';
 import { startApiServer } from './api/server.js';
 import { createLedger } from './ledger.js';
 import { createKeyedMutex } from './lib/mutex.js';
+import { createCounterSource } from './lib/counter-source.js';
 import { createInstanceLock, lockPathFor } from './lib/instance-lock.js';
 import { validateConfig } from './lib/config-validate.js';
 import bolt11Lib from 'bolt11';
@@ -338,26 +339,25 @@ var verifyProofsDleq = (proofs, wallet, mintUrl) => {
     return verified;
 };
 
-// NUT-13: Counter source for deterministic secrets (backed by store)
-var createCounterSource = () => ({
-    reserve: async (keysetId, n) => {
-        var current = (await store.getCounter(keysetId)) || 0;
-        if (n > 0) await store.setCounter(keysetId, current + n);
-        return { start: current, count: n };
-    },
-    advanceToAtLeast: async (keysetId, minNext) => {
-        var current = (await store.getCounter(keysetId)) || 0;
-        if (minNext > current) await store.setCounter(keysetId, minNext);
-    },
-    snapshot: async () => ({}),
-});
+// NUT-13: Counter source for deterministic secrets (backed by store).
+//
+// ONE source for every wallet, on purpose. It is stateless - the cursor lives
+// in the store - but it carries the per-keyset lock that keeps a reservation
+// atomic, and a lock only serializes the callers that share it. cashu-ts calls
+// into this re-entrantly from mintProofsBolt11, wallet.send and
+// meltProofsBolt11, which run concurrently. See lib/counter-source.js for the
+// full argument and the lock order.
+//
+// `store` is read late: this is built at module load, the backend is not
+// wired up until boot.
+var counterSource = createCounterSource({ getStore: () => store, log });
 
 // NUT-13: Create wallet with seed if configured
 var createWalletForMint = (mintUrl) => {
     var opts = config.seed ? {
         bip39seed: hexToBytes(config.seed),
         secretsPolicy: 'deterministic',
-        counterSource: createCounterSource(),
+        counterSource,
     } : {};
     return new Wallet(mintUrl, opts);
 };
@@ -379,6 +379,17 @@ var withPaymentLock = createKeyedMutex();
 // NWC lookup_invoice, and POST /receive/check), and it both adds proofs and
 // credits an allocation - so two of them racing could credit twice.
 var withQuoteLock = createKeyedMutex();
+
+// LOCK ORDER, whole process:
+//
+//   ledger lock                    (taken and released outside the two below)
+//   withPaymentLock(mintUrl)  or  withQuoteLock(quote)
+//     -> NUT-13 counter lock(keysetId)   inside cashu-ts, see lib/counter-source.js
+//        -> store lock                   (FileStore write mutex / SQL row lock)
+//
+// Every level is a leaf below the one above it and nothing acquires upwards,
+// so the order cannot cycle. Only withPaymentLock and withQuoteLock are ever
+// held across a mint call; the counter lock and the ledger lock are not.
 
 // Fields a caller may set on a connection at creation time. Anything not
 // listed here is owned by createNWCconnection itself (keys, NWC string,

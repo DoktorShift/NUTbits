@@ -31,6 +31,7 @@ nutbits.js               # Core bridge: mint management, NWC protocol, payment f
 ledger.js                # THE allocation ledger - sole owner of dedicated_balance_msat
 lib/
   mutex.js               # createMutex / createKeyedMutex - the only locking primitive
+  counter-source.js      # NUT-13 deterministic counters - atomic per-keyset reservation
   instance-lock.js       # PID-file guard: one NUTbits process per state backend
   config-validate.js     # Corrects and reports bad env values before first use
 test/                    # node:test suites - `npm test`, no dependencies, no mint needed
@@ -226,6 +227,9 @@ NUTbits supports Lightning Addresses across all interfaces:
 - Write `dedicated_balance_msat` anywhere except `ledger.js`.
 - Add a fifth hand-rolled promise-chain lock - use `lib/mutex.js`.
 - Debit a balance after a payment instead of reserving before it.
+- Advance a NUT-13 counter with `getCounter` + `setCounter` - that read-modify-write
+  is a race that reissues blinded messages. Use the store's `reserveCounter` /
+  `advanceCounter`, through `lib/counter-source.js`.
 
 ## Security hardening (recent)
 

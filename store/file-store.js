@@ -217,6 +217,12 @@ export class FileStore {
     }
 
     // ── Counters (NUT-13) ───────────────────────────────────────────
+    //
+    // reserveCounter is the ONLY correct way to consume counters: a
+    // getCounter + setCounter pair is a read-modify-write, and the await
+    // between the two lets a second reservation read the same cursor and
+    // derive the same blinded messages. getCounter/setCounter below are for
+    // reading and for migrations, not for advancing a live cursor.
 
     async getCounter(keysetId) {
         return this.#state.counters[keysetId] || null;
@@ -226,6 +232,31 @@ export class FileStore {
         return this.#withLock(() => {
             this.#state.counters[keysetId] = next;
             this.#flush();
+        });
+    }
+
+    // Reserve n counters and return the value the cursor had before. n is a
+    // non-negative safe integer; n === 0 must not mutate anything (that is
+    // cashu-ts peeking at the cursor).
+    async reserveCounter(keysetId, n) {
+        if (!n) return this.#state.counters[keysetId] || 0;
+        return this.#withLock(() => {
+            var start = this.#state.counters[keysetId] || 0;
+            this.#state.counters[keysetId] = start + n;
+            this.#flush();
+            return start;
+        });
+    }
+
+    // Monotonic bump. Returns the resulting cursor, which is never lower than
+    // the one it started at.
+    async advanceCounter(keysetId, minNext) {
+        return this.#withLock(() => {
+            var current = this.#state.counters[keysetId] || 0;
+            if (minNext <= current) return current;
+            this.#state.counters[keysetId] = minNext;
+            this.#flush();
+            return minNext;
         });
     }
 

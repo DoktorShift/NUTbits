@@ -261,6 +261,17 @@ export class MysqlStore {
     }
 
     // ── Counters (NUT-13) ───────────────────────────────────────────
+    //
+    // reserveCounter is the ONLY correct way to consume counters: a
+    // getCounter + setCounter pair is a read-modify-write, and the await
+    // between the two lets a second reservation read the same cursor and
+    // derive the same blinded messages. getCounter/setCounter below are for
+    // reading and for migrations, not for advancing a live cursor.
+    //
+    // MySQL is the one backend where the caller may not be the only writer:
+    // the single-instance guard is a same-host PID file, so two machines can
+    // share this database. That is why the reservation is done in the
+    // database, in a transaction, rather than trusting an in-process lock.
 
     async getCounter(keysetId) {
         var [rows] = await this.#pool.execute('SELECT next_counter FROM counters WHERE keyset_id = ?', [keysetId]);
@@ -272,6 +283,57 @@ export class MysqlStore {
             'INSERT INTO counters (keyset_id, next_counter) VALUES (?, ?) ON DUPLICATE KEY UPDATE next_counter = ?',
             [keysetId, next, next]
         );
+    }
+
+    // Reserve n counters and return the value the cursor had before. n is a
+    // non-negative safe integer; n === 0 must not mutate anything (that is
+    // cashu-ts peeking at the cursor).
+    //
+    // The upsert takes an exclusive lock on the row and holds it until COMMIT,
+    // so the SELECT that follows it on the SAME connection reads our own
+    // increment and nobody else's - `next_counter - n` is exactly the cursor
+    // we replaced. Splitting these across pooled connections, or reading
+    // outside the transaction, would reintroduce the race.
+    async reserveCounter(keysetId, n) {
+        if (!n) return (await this.getCounter(keysetId)) || 0;
+        var conn = await this.#pool.getConnection();
+        try {
+            await conn.beginTransaction();
+            await conn.execute(
+                'INSERT INTO counters (keyset_id, next_counter) VALUES (?, ?) ON DUPLICATE KEY UPDATE next_counter = next_counter + ?',
+                [keysetId, n, n]
+            );
+            var [rows] = await conn.execute('SELECT next_counter FROM counters WHERE keyset_id = ?', [keysetId]);
+            await conn.commit();
+            return Number(rows[0].next_counter) - n;
+        } catch (e) {
+            await conn.rollback();
+            throw e;
+        } finally {
+            conn.release();
+        }
+    }
+
+    // Monotonic bump. Returns the resulting cursor, which is never lower than
+    // the one it started at. GREATEST does the comparison inside the database,
+    // so a concurrent bump can only ever push it further forward.
+    async advanceCounter(keysetId, minNext) {
+        var conn = await this.#pool.getConnection();
+        try {
+            await conn.beginTransaction();
+            await conn.execute(
+                'INSERT INTO counters (keyset_id, next_counter) VALUES (?, ?) ON DUPLICATE KEY UPDATE next_counter = GREATEST(next_counter, ?)',
+                [keysetId, minNext, minNext]
+            );
+            var [rows] = await conn.execute('SELECT next_counter FROM counters WHERE keyset_id = ?', [keysetId]);
+            await conn.commit();
+            return Number(rows[0].next_counter);
+        } catch (e) {
+            await conn.rollback();
+            throw e;
+        } finally {
+            conn.release();
+        }
     }
 
     // ── Daily Spend Tracking ─────────────────────────────────────────
