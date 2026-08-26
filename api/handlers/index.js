@@ -3,6 +3,7 @@
 
 import { sumProofs } from '@cashu/cashu-ts';
 import { createKeyedMutex } from '../../lib/mutex.js';
+import { VERSION } from '../../lib/version.js';
 import { validateLightningAddress, fetchPayRequest, requestLnurlInvoice } from 'nostr-core';
 import bolt11Lib from 'bolt11';
 import fs from 'node:fs';
@@ -188,7 +189,7 @@ export function registerHandlers(router, ctx) {
         var ledgerSnapshot = await ledger.snapshot();
 
         return {
-            version: config.version || '0.8.0',
+            version: config.version || VERSION,
             uptime_ms: Date.now() - ctx.startedAt,
             mint: {
                 name: mintInfo?.name || 'unknown',

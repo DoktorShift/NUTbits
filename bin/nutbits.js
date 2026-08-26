@@ -6,6 +6,7 @@
 import { parseArgs } from 'node:util';
 import { createClient } from '../cli/client.js';
 import { c } from '../cli/colors.js';
+import { VERSION } from '../lib/version.js';
 
 // ── Command Registry ─────────────────────────────────────────────────────
 
@@ -79,7 +80,7 @@ var { values: flags, positionals } = parseArgs({
 // ── Version ──────────────────────────────────────────────────────────────
 
 if (flags.version) {
-    console.log('nutbits-cli 0.7.0');
+    console.log(`nutbits-cli ${VERSION}`);
     process.exit(0);
 }
 
