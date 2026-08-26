@@ -1711,6 +1711,9 @@ var bootWait = ms => new Promise(r => setTimeout(r, ms));
     }
 
     // ── Storage ───────────────────────────────────────────────────
+    // Reservations left by a previous process, restored held. Reported below,
+    // with the transaction scan, because they are two views of one situation.
+    var ledgerRestore = { durable: false, restored: 0, holds: [] };
     try {
         store = await createStore(config, log);
         // The ledger owns every allocation write and must exist before any
@@ -1723,6 +1726,11 @@ var bootWait = ms => new Promise(r => setTimeout(r, ms));
             getConnections: () => nutbits.state.nostr_state.nwc_info,
             listMints: () => mintManager.orderedMints,
         });
+        // Read committed funds back BEFORE anything can spend. A payment that
+        // was in flight when the last process died returns as a hold, so the
+        // pool it was drawn from is not handed out twice while an operator
+        // works out what the mint did with it.
+        ledgerRestore = await ledger.restore();
         bootLine(`${c.green}●${c.reset}`, 'Storage', `${config.stateBackend}`);
     } catch (e) {
         bootLine(`${c.red}✗${c.reset}`, 'Storage', `failed: ${e.message}`);
@@ -1795,13 +1803,26 @@ var bootWait = ms => new Promise(r => setTimeout(r, ms));
     }
 
     // ── Interrupted payments ──────────────────────────────────────
-    // Reservations live in memory, so a crash between the melt and its
-    // settlement leaves nothing recording that funds were committed. The
-    // transaction record IS durable and is written BEFORE the melt, so an
-    // outgoing payment that is neither paid nor failed is precisely one whose
-    // outcome we never learned. The mint knows; we do not. Surface it so an
-    // operator can reconcile, rather than meeting it later as a balance that
-    // does not add up.
+    // TWO SIGNALS, ONE SITUATION - reported together so a single interrupted
+    // payment is not counted twice.
+    //
+    //   1. The ledger's reservation, restored above and held. This is the one
+    //      that matters: it keeps the funds committed and it names an id an
+    //      operator can resolve. It covers CLI/GUI payments too, whose
+    //      transaction record is only written after the melt returns.
+    //   2. The transaction record, written BEFORE the melt, so an outgoing
+    //      payment that is neither paid nor failed is one whose outcome we
+    //      never learned. It carries the payment hash - the thing you actually
+    //      ask the mint about - which the reservation does not.
+    //
+    // Neither can be matched to the other: the reservation record carries no
+    // payment hash. That is deliberate - the ledger's contract is about
+    // amounts, not about which invoice - so rather than guess at a pairing,
+    // both are reported as one item with both facets. Each then stops
+    // repeating on its own terms: the transaction is stamped once and never
+    // reported again, the hold persists until an operator resolves it, so by
+    // the next boot only the unresolved half is still speaking up.
+    var restoredHolds = ledgerRestore.holds || [];
     var interrupted = [];
     for (var connPk in nutbits.state.nostr_state.nwc_info) {
         var txs = nutbits.state.nostr_state.nwc_info[connPk]?.tx_history || {};
@@ -1816,20 +1837,42 @@ var bootWait = ms => new Promise(r => setTimeout(r, ms));
             }
         }
     }
-    if (interrupted.length > 0) {
-        log.error('RECONCILE: outgoing payments with no recorded outcome', {
-            count: interrupted.length,
+    if (interrupted.length > 0 || restoredHolds.length > 0) {
+        log.error('RECONCILE: payments with no recorded outcome', {
+            held_reservations: restoredHolds.length,
+            held_sats: restoredHolds.reduce((sum, h) => sum + h.sats, 0),
+            unrecorded_transactions: interrupted.length,
+            holds: restoredHolds.slice(0, 20).map(h => ({
+                id: h.id,
+                connection: h.pubkey ? h.pubkey.slice(0, 8) + '...' : 'shared',
+                sats: h.sats,
+            })),
             payments: interrupted.slice(0, 20).map(p => ({
                 connection: p.pubkey.slice(0, 8) + '...',
                 payment_hash: p.hash.slice(0, 12) + '...',
                 sats: p.sats,
             })),
         });
-        bootWarnings.push(`  ${c.yellow}!${c.reset}  ${c.yellow}${interrupted.length} outgoing payment${interrupted.length === 1 ? '' : 's'} with no recorded outcome - check the mint (details in logs)${c.reset}`);
 
-        // Stamp them so this reports each payment once rather than on every
-        // boot forever. `paid` is untouched: if one did settle at the mint the
-        // record stays unpaid, which is what makes it worth reconciling.
+        // One line, both numbers, because the same payment usually appears in
+        // both. The hold is what the operator acts on, so it leads.
+        var reconcileParts = [];
+        if (restoredHolds.length > 0) {
+            reconcileParts.push(`${restoredHolds.length} payment${restoredHolds.length === 1 ? '' : 's'} still committed from a previous run`);
+        }
+        if (interrupted.length > 0) {
+            reconcileParts.push(`${interrupted.length} transaction${interrupted.length === 1 ? '' : 's'} with no recorded outcome`);
+        }
+        var reconcileHint = restoredHolds.length > 0 && interrupted.length > 0
+            ? ' - likely the same payments seen from both sides. Check the mint, then resolve each hold'
+            : (restoredHolds.length > 0 ? ' - check the mint, then resolve each hold' : ' - check the mint');
+        bootWarnings.push(`  ${c.yellow}!${c.reset}  ${c.yellow}${reconcileParts.join(', ')}${reconcileHint} (details in logs)${c.reset}`);
+
+        // Stamp the transactions so this reports each payment once rather than
+        // on every boot forever. `paid` is untouched: if one did settle at the
+        // mint the record stays unpaid, which is what makes it worth
+        // reconciling. The holds are NOT stamped - they are meant to keep
+        // reporting until resolved, because they are still holding funds.
         for (var flagged of interrupted) {
             var record = nutbits.state.nostr_state.nwc_info[flagged.pubkey]?.tx_history?.[flagged.hash];
             if (record) record.err_msg = 'outcome unknown - interrupted before it was recorded';
@@ -1837,6 +1880,14 @@ var bootWait = ms => new Promise(r => setTimeout(r, ms));
                 err_msg: 'outcome unknown - interrupted before it was recorded',
             }).catch(() => {});
         }
+    }
+
+    // A backend that cannot persist reservations is a fund-safety gap, not a
+    // detail: it is the state this release exists to remove.
+    if (!ledgerRestore.durable) {
+        bootWarnings.push(`  ${c.yellow}!${c.reset}  ${c.yellow}This storage backend cannot persist payment reservations - a crash mid-payment will forget committed funds${c.reset}`);
+    } else if (ledgerRestore.error) {
+        bootWarnings.push(`  ${c.yellow}!${c.reset}  ${c.yellow}Could not read persisted reservations - committed funds may be unaccounted for (details in logs)${c.reset}`);
     }
 
     // ── Relays - check status after connections established ───────

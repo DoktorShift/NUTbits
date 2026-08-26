@@ -7,7 +7,8 @@ import { deriveKey, deriveKeyLegacy, encryptValue, decryptValue, decryptState, p
 import { isPersistableConnection } from './connection-utils.js';
 import { createKeyedMutex } from '../lib/mutex.js';
 
-var SCHEMA_VERSION = 1;
+// 1 → 2: `reservations`, the durable record of funds committed to a payment.
+var SCHEMA_VERSION = 2;
 
 export class SqliteStore {
     #db;
@@ -36,6 +37,7 @@ export class SqliteStore {
         this.#db.pragma('foreign_keys = ON');
 
         this.#createSchema();
+        this.#migrateSchema();
         this.#initEncryptionKey();
 
         // Migrate from .enc if database is empty and .enc exists
@@ -251,6 +253,52 @@ export class SqliteStore {
         this.#db.prepare("DELETE FROM daily_spend WHERE spend_key NOT LIKE ?").run(`%:${date}`);
     }
 
+    // ── Payment Reservations ─────────────────────────────────────────
+    // Funds committed to an outgoing payment, owned by ledger.js. Open
+    // reservations only: settle, release and resolve delete their record.
+    // Whatever is still here at boot is a payment whose outcome was never
+    // learned, and comes back HELD.
+    //
+    // Stored in the clear, like `balance`, `daily_spend` and `counters`: a
+    // reservation is an id, a public connection key, two amounts, a timestamp
+    // and an operator-facing reason - the same reason string /api/v1/ledger
+    // already returns. Encrypting it would buy nothing and would make the one
+    // record that MUST survive a crash depend on a decrypt succeeding.
+
+    async listReservations() {
+        var rows = this.#db.prepare(
+            'SELECT id, app_pubkey, gross_msat, net_msat, created_at, held, reason FROM reservations ORDER BY id'
+        ).all();
+        return rows.map(r => ({
+            id: Number(r.id),
+            pubkey: r.app_pubkey || null,
+            grossMsat: Number(r.gross_msat),
+            netMsat: Number(r.net_msat),
+            createdAt: Number(r.created_at) || 0,
+            held: !!r.held,
+            reason: r.reason || null,
+        }));
+    }
+
+    async setReservation(id, reservation) {
+        this.#db.prepare(
+            `INSERT OR REPLACE INTO reservations (id, app_pubkey, gross_msat, net_msat, created_at, held, reason)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+            Number(id),
+            reservation.pubkey || null,
+            Number(reservation.grossMsat) || 0,
+            Number(reservation.netMsat) || 0,
+            Number(reservation.createdAt) || 0,
+            reservation.held ? 1 : 0,
+            reservation.reason || null
+        );
+    }
+
+    async deleteReservation(id) {
+        this.#db.prepare('DELETE FROM reservations WHERE id = ?').run(Number(id));
+    }
+
     // ── Bulk ──────────────────────────────────────────────────────────
 
     async saveAll() {
@@ -304,8 +352,39 @@ export class SqliteStore {
                 spend_key TEXT PRIMARY KEY,
                 sats INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS reservations (
+                id INTEGER PRIMARY KEY,
+                app_pubkey TEXT,
+                gross_msat INTEGER NOT NULL DEFAULT 0,
+                net_msat INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER,
+                held INTEGER NOT NULL DEFAULT 0,
+                reason TEXT
+            );
         `);
         this.#db.prepare("INSERT OR IGNORE INTO config (key, value) VALUES ('schema_version', ?)").run(String(SCHEMA_VERSION));
+    }
+
+    // Every statement above is idempotent and runs on every open, so an
+    // existing database gains new tables and indexes just by starting up. What
+    // it does NOT gain is a corrected version marker: `INSERT OR IGNORE` leaves
+    // the old row alone. This moves it, the same way #migrateScryptParams moves
+    // `scrypt_version` - one transaction, marker written with the work, so a
+    // crash half way leaves the database on the version it actually has.
+    #migrateSchema() {
+        var row = this.#db.prepare("SELECT value FROM config WHERE key = 'schema_version'").get();
+        var current = row ? Number(row.value) : 0;
+        if (!Number.isInteger(current) || current < 0) current = 0;
+        if (current >= SCHEMA_VERSION) return;
+
+        this.#db.transaction(() => {
+            // v1 → v2 adds `reservations`, which #createSchema has already
+            // created. There is no data to move: a process that predates this
+            // held its reservations in memory, so an upgrading wallet has
+            // nothing committed to recover. The step exists so the marker is
+            // accurate for the migrations that come after it.
+            this.#db.prepare("INSERT OR REPLACE INTO config (key, value) VALUES ('schema_version', ?)").run(String(SCHEMA_VERSION));
+        })();
     }
 
     #initEncryptionKey() {
@@ -413,6 +492,22 @@ export class SqliteStore {
                             txIns.run(pmthash, appPk, tx.type || '', tx.amount || 0, tx.paid ? 1 : 0, tx.created_at, tx.settled_at, encryptValue(this.#key, JSON.stringify(tx)));
                         }
                     }
+                }
+
+                // Open reservations. A wallet that switches backends mid-flight
+                // must not lose its committed funds on the way across - that is
+                // the same silent forgetting persistence exists to prevent.
+                var resIns = this.#db.prepare(
+                    `INSERT OR REPLACE INTO reservations (id, app_pubkey, gross_msat, net_msat, created_at, held, reason)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)`
+                );
+                for (var res of Object.values(restored.reservations || {})) {
+                    if (!Number.isInteger(Number(res?.id))) continue;
+                    resIns.run(
+                        Number(res.id), res.pubkey || null,
+                        Number(res.grossMsat) || 0, Number(res.netMsat) || 0,
+                        Number(res.createdAt) || 0, res.held ? 1 : 0, res.reason || null
+                    );
                 }
             })();
 

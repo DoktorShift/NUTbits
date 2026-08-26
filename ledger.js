@@ -36,11 +36,20 @@
 // references with its own state while the SQL backends hand out fresh copies,
 // so writing only one of the two behaves differently per backend.
 //
-// KNOWN GAP: reservations live in memory. If the process dies mid-payment the
-// reservation is lost while the payment may still have settled. The durable
-// signal for that is the transaction record, which is written before the melt
-// - see the boot reconciliation scan in nutbits.js. Persisting reservations is
-// the next step and is required before running more than one instance.
+// DURABILITY. Reservations are written to the store as well as held in memory.
+// The reason is that hold durability was inverted: a hold is a payment whose
+// outcome the mint never confirmed, so it is precisely the commitment that
+// must survive a restart - and it was the one a restart discarded, silently
+// freeing funds that may already have left. Now `reserve` writes the record
+// before the payment is allowed to proceed, `hold` updates it, and only
+// `settle`, `release` and `resolveHold` remove it. Whatever is still in the
+// store at boot is by definition an unknown outcome, so `restore()` brings it
+// back HELD - the operator resolves it through
+// POST /api/v1/ledger/holds/:id/resolve rather than having it quietly vanish.
+//
+// This is still ONE process. The reservations are durable; the locks are not
+// cluster locks, so two instances against one backend remains unsupported.
+// See docs/DATABASE.md.
 
 import { sumProofs } from '@cashu/cashu-ts';
 
@@ -73,6 +82,15 @@ var assertMsat = (value, label) => {
     return value;
 };
 
+// A number read back from storage is not to be trusted: it survived a crash,
+// and on MySQL it may arrive as a string. Returns it only if it is a
+// non-negative, exactly representable integer - otherwise null, so the caller
+// has to decide what an unusable value means rather than inheriting a NaN.
+var usableNumber = value => {
+    var n = Number(value);
+    return Number.isInteger(n) && n >= 0 && n <= MAX_MSAT ? n : null;
+};
+
 // Throw values are not guaranteed to be Errors.
 var errorText = e => {
     if (e && typeof e.message === 'string' && e.message) return e.message;
@@ -80,6 +98,27 @@ var errorText = e => {
 };
 
 var mask = pubkey => (typeof pubkey === 'string' && pubkey.length > 8 ? pubkey.slice(0, 8) + '...' : String(pubkey));
+
+// A hold reason is free text derived from whatever the mint or the runtime
+// threw. It is already operator-visible (logs, GET /api/v1/ledger), but it is
+// also unbounded, and it is now written to a database column. Clip it.
+var MAX_REASON = 300;
+var clipReason = reason => {
+    var text = String(reason == null ? '' : reason);
+    return text.length > MAX_REASON ? text.slice(0, MAX_REASON - 1) + '…' : text;
+};
+
+// Why a restored reservation is held rather than released.
+var RESTART_REASON = 'process restarted while the payment was in flight - outcome unknown';
+var RESTART_SUFFIX = ' (still unresolved after a restart)';
+
+// Carry forward what the previous process knew, and note that a restart has
+// not resolved it. Appended at most once however many restarts it survives -
+// otherwise the note would grow until it crowded out the reason itself.
+var restartReason = previous => {
+    if (!previous) return RESTART_REASON;
+    return previous.endsWith(RESTART_SUFFIX) ? previous : previous + RESTART_SUFFIX;
+};
 
 /**
  * Build the ledger.
@@ -207,6 +246,76 @@ export function createLedger({ store, config, log, getConnections, listMints }) 
         return msat;
     };
 
+    // ── Reservation persistence ────────────────────────────────────────────
+    // Also called with the lock held, and never across a mint call: every one
+    // of these is a single store write on a path that already touched the
+    // store, or on a path where a missing durable record is the bug.
+
+    // A backend that predates reservation persistence is refused nothing - it
+    // just cannot make the commitment durable, and must say so. All three
+    // shipped backends implement these three methods; this guard exists so a
+    // partial store double, or a backend added later that forgets them, fails
+    // loudly instead of quietly losing the record.
+    var durable = !!(store
+        && typeof store.setReservation === 'function'
+        && typeof store.deleteReservation === 'function'
+        && typeof store.listReservations === 'function');
+    var warnedNotDurable = false;
+    var warnNotDurable = () => {
+        if (warnedNotDurable) return;
+        warnedNotDurable = true;
+        log.warn('LEDGER: this store cannot persist reservations - a crash mid-payment will forget committed funds');
+    };
+
+    // The durable shape of a reservation. Deliberately identical to the
+    // in-memory one minus nothing: there are no secrets in it - an id, a public
+    // connection key, two amounts, a timestamp and a reason string the API
+    // already hands out - so no backend needs to encrypt it.
+    var recordOf = reservation => ({
+        id: reservation.id,
+        pubkey: reservation.pubkey,
+        grossMsat: reservation.grossMsat,
+        netMsat: reservation.netMsat,
+        createdAt: reservation.createdAt,
+        held: reservation.held,
+        reason: reservation.reason,
+    });
+
+    // `reserve` is the one transition where a failed write MUST refuse: nothing
+    // has moved yet, and an in-flight payment with no durable record is exactly
+    // the gap this exists to close. Let it throw.
+    var persistNewReservation = async reservation => {
+        if (!durable) return warnNotDurable();
+        await store.setReservation(reservation.id, recordOf(reservation));
+    };
+
+    // Every later transition is past the point of no return, so a failed write
+    // must not throw - `settle` and `hold` in particular are called where a
+    // throw would strand the commitment or replace the original error. Leaving
+    // the row behind is safe: the next boot restores it as a hold, keeping the
+    // funds committed until an operator says otherwise.
+    var persistReservation = async reservation => {
+        if (!durable) return warnNotDurable();
+        try {
+            await store.setReservation(reservation.id, recordOf(reservation));
+        } catch (e) {
+            log.error('LEDGER: could not persist a reservation change', { id: reservation.id, error: errorText(e) });
+        }
+    };
+
+    // A failed delete leaves a row that comes back as a hold - visible and
+    // resolvable, which is the direction to fail in.
+    var forgetReservation = async id => {
+        if (!durable) return warnNotDurable();
+        try {
+            await store.deleteReservation(id);
+        } catch (e) {
+            log.error('LEDGER: could not remove a settled reservation record, it will return as a hold', {
+                id, error: errorText(e),
+            });
+        }
+    };
+
     var debit = async (pubkey, msat) => {
         var conn = connectionOf(pubkey);
         if (!conn) {
@@ -273,7 +382,7 @@ export function createLedger({ store, config, log, getConnections, listMints }) 
         if (grossMsat > poolAvailable) throw shortfall('pool', poolAvailable, grossMsat);
 
         var id = nextReservationId++;
-        reservations.set(id, {
+        var reservation = {
             id,
             pubkey: dedicated ? pubkey : null,
             grossMsat,
@@ -281,7 +390,12 @@ export function createLedger({ store, config, log, getConnections, listMints }) 
             createdAt: Date.now(),
             held: false,
             reason: null,
-        });
+        };
+        // Durable copy FIRST, and this one is allowed to throw. A commitment
+        // the store never accepted must not authorise a payment: the whole
+        // point of the record is to outlive the process that made it.
+        await persistNewReservation(reservation);
+        reservations.set(id, reservation);
         log.debug('LEDGER: reserved', { id, pubkey: mask(pubkey), sats: Math.ceil(grossMsat / 1000) });
         return id;
     });
@@ -310,12 +424,20 @@ export function createLedger({ store, config, log, getConnections, listMints }) 
         // A shared-pot payment needs no debit: the proofs left the pool, and the
         // pool is read live. Only allocations are bookkeeping.
         if (reservation.pubkey) await debit(reservation.pubkey, actualMsat);
+        // The durable record goes LAST, after the debit it is standing in for.
+        // If the debit threw, the row survives and the next boot brings it back
+        // as a hold - which is recoverable. Dropping it first and then failing
+        // to debit would leave the allocation holding funds it has spent, and
+        // say nothing.
+        await forgetReservation(id);
         log.debug('LEDGER: settled', { id, sats: Math.floor(actualMsat / 1000) });
     });
 
     /** The mint confirmed nothing moved. Hands the funds straight back. */
     var release = id => withLedgerLock(async () => {
-        if (reservations.delete(id)) log.debug('LEDGER: released', { id });
+        if (!reservations.delete(id)) return;
+        await forgetReservation(id);
+        log.debug('LEDGER: released', { id });
     });
 
     /**
@@ -329,7 +451,12 @@ export function createLedger({ store, config, log, getConnections, listMints }) 
         var reservation = reservations.get(id);
         if (!reservation) return;
         reservation.held = true;
-        reservation.reason = String(reason || 'unknown');
+        reservation.reason = clipReason(reason || 'unknown');
+        // A hold is the reservation that most needs to outlive this process, so
+        // the durable copy is updated too. A failed write does not throw here:
+        // hold is called from a catch block, and the funds stay committed in
+        // memory either way.
+        await persistReservation(reservation);
         log.error('LEDGER: payment outcome unknown, funds stay committed', {
             id,
             pubkey: reservation.pubkey ? mask(reservation.pubkey) : 'shared',
@@ -351,9 +478,13 @@ export function createLedger({ store, config, log, getConnections, listMints }) 
         if (settled) {
             var spent = actualMsat === undefined ? reservation.netMsat : assertMsat(actualMsat, 'actualMsat');
             if (reservation.pubkey) await debit(reservation.pubkey, spent);
+            // Durable record last, for the same reason as settle: a debit that
+            // throws must leave something behind to resolve again.
+            await forgetReservation(id);
             log.warn('LEDGER: held reservation resolved as settled', { id, sats: Math.floor(spent / 1000) });
             return { settled: true, spentMsat: spent };
         }
+        await forgetReservation(id);
         log.warn('LEDGER: held reservation resolved as not settled', { id });
         return { settled: false, spentMsat: 0 };
     });
@@ -394,6 +525,113 @@ export function createLedger({ store, config, log, getConnections, listMints }) 
         else await hold(id, errorText(outcome.reason) || 'payment outcome not reported');
         return outcome.value;
     };
+
+    // ── Boot recovery ──────────────────────────────────────────────────────
+
+    /**
+     * Load reservations left behind by a previous process.
+     *
+     * Explicitly called at boot, right after the store opens and BEFORE any
+     * connection can go live - nothing may reserve against a pool whose earlier
+     * commitments have not been read back yet. Kept out of the constructor so
+     * that stays synchronous.
+     *
+     * Everything found is restored HELD. A record only survives if the process
+     * died before settle, release or resolve removed it, which means the mint's
+     * answer was never seen. Releasing on that evidence would hand back funds
+     * that may already have left; holding keeps them committed until an
+     * operator checks the mint and calls resolveHold.
+     *
+     * Idempotent: a second call adds nothing it already has.
+     *
+     * @returns {Promise<{durable:boolean, restored:number, holds:Array, error?:string}>}
+     */
+    var restore = () => withLedgerLock(async () => {
+        if (!durable) {
+            warnNotDurable();
+            return { durable: false, restored: 0, holds: [] };
+        }
+
+        var rows;
+        try {
+            rows = await store.listReservations();
+        } catch (e) {
+            // Do not guess. Reporting zero holds when the answer is unknown is
+            // the same silent-free-funds failure this replaced.
+            log.error('LEDGER: could not read persisted reservations - committed funds may be unaccounted for', {
+                error: errorText(e),
+            });
+            return { durable: true, restored: 0, holds: [], error: errorText(e) };
+        }
+
+        var holds = [];
+        for (var row of rows || []) {
+            var id = Number(row && row.id);
+            if (!Number.isInteger(id) || id <= 0) {
+                log.error('LEDGER: skipping a persisted reservation with an unusable id', { id: row && row.id });
+                continue;
+            }
+            if (reservations.has(id)) continue;
+
+            // A corrupt amount must not become "commits nothing". Fall back to
+            // the net figure, and say so - a hold for the wrong amount is still
+            // an alarm an operator can act on, a hold for zero is not.
+            var grossMsat = usableNumber(row.grossMsat);
+            var netMsat = usableNumber(row.netMsat);
+            if (grossMsat === null) {
+                log.error('LEDGER: persisted reservation has an unusable committed amount', {
+                    id, grossMsat: row.grossMsat, fallback_msat: netMsat,
+                });
+                grossMsat = netMsat === null ? 0 : netMsat;
+            }
+            if (netMsat === null) netMsat = grossMsat;
+
+            var createdAt = usableNumber(row.createdAt);
+            var previous = row.held && row.reason ? clipReason(row.reason) : '';
+            var reservation = {
+                id,
+                pubkey: typeof row.pubkey === 'string' && row.pubkey ? row.pubkey : null,
+                grossMsat,
+                netMsat,
+                createdAt: createdAt || Date.now(),
+                held: true,
+                // Keep what the previous process knew. A hold it had already
+                // reasoned about is more useful than "restarted", and losing it
+                // would cost the operator the only clue they had.
+                reason: clipReason(restartReason(previous)),
+            };
+
+            reservations.set(id, reservation);
+            // Ids must never collide with a restored one: two reservations
+            // under one id would let resolveHold clear the wrong commitment.
+            if (id >= nextReservationId) nextReservationId = id + 1;
+            // Write back so the durable copy says "held", with the reason, for
+            // anyone reading the store directly - and so a second crash before
+            // resolution still carries the original reason forward.
+            await persistReservation(reservation);
+
+            holds.push({
+                id,
+                pubkey: reservation.pubkey,
+                sats: Math.ceil(grossMsat / 1000),
+                reason: reservation.reason,
+                age_ms: Math.max(0, Date.now() - reservation.createdAt),
+            });
+        }
+
+        if (holds.length > 0) {
+            log.error('LEDGER: reservations restored from a previous run and held pending resolution', {
+                count: holds.length,
+                sats: holds.reduce((sum, h) => sum + h.sats, 0),
+                holds: holds.slice(0, 20).map(h => ({
+                    id: h.id,
+                    connection: h.pubkey ? mask(h.pubkey) : 'shared',
+                    sats: h.sats,
+                })),
+            });
+        }
+        return { durable: true, restored: holds.length, holds };
+    });
 
     // ── Allocation management ──────────────────────────────────────────────
 
@@ -468,7 +706,13 @@ export function createLedger({ store, config, log, getConnections, listMints }) 
         var committed = reservedMsat(pubkey);
 
         for (var reservation of reservations.values()) {
-            if (reservation.pubkey === pubkey) reservation.pubkey = null;
+            if (reservation.pubkey !== pubkey) continue;
+            reservation.pubkey = null;
+            // Persist the re-pointing too. Without it a crash between here and
+            // the payment's outcome would restore a reservation charged to a
+            // connection whose allocation is now zero, and settling it would
+            // trip the debit alarm for funds that were never its to pay.
+            await persistReservation(reservation);
         }
         if (allocated > 0) await writeBalance(pubkey, 0);
 
@@ -557,5 +801,6 @@ export function createLedger({ store, config, log, getConnections, listMints }) 
         reserve, settle, release, hold, resolveHold, withReservation,
         credit, fund, withdraw, releaseAll,
         balanceFor, withdrawableFor, snapshot,
+        restore,
     };
 }

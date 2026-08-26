@@ -61,9 +61,18 @@ connections   - one row per NWC connection (app_pubkey, data_enc, balance)
 transactions  - one row per payment (payment_hash, app_pubkey, data_enc)
               includes: fees_paid (routing), service_fee (operator), settled_at
 daily_spend   - per-connection daily spend tracking (spend_key, sats)
+reservations  - funds committed to a payment in flight (id, app_pubkey, gross_msat,
+              net_msat, created_at, held, reason) - owned by ledger.js, removed on
+              settle/release/resolve, restored as holds at boot. Not encrypted:
+              no secrets, same as balance and daily_spend.
 mints         - configured mints (url, last_healthy)
-config        - key-value settings (active_mint_url, encryption_salt)
+config        - key-value settings (active_mint_url, encryption_salt, schema_version)
 ```
+
+Existing databases upgrade themselves on first start. `CREATE TABLE IF NOT
+EXISTS` runs on every open, so new tables simply appear; the `schema_version`
+row in `config` then moves forward in its own transaction. Nothing is rewritten
+and nothing is lost.
 
 ## MySQL Backend
 
@@ -82,8 +91,10 @@ want the wallet state to live somewhere other than the NUTbits host.
 > Since v0.8.1 a second instance on the same host is refused at boot via a PID
 > lock beside the state file. That guard cannot see another *machine*, so
 > pointing two hosts at one MySQL database is still your responsibility to
-> avoid. Making it safe needs a lock held in the database itself, plus
-> persisted payment reservations - see `ledger.js` for what that entails.
+> avoid. Payment reservations are now persisted, which was one prerequisite,
+> but the remaining one is not met: the locks in `lib/mutex.js` serialize one
+> event loop, not a cluster, so two processes still cannot see each other's
+> in-flight work. Making it safe needs a lock held in the database itself.
 
 ```bash
 # Install driver

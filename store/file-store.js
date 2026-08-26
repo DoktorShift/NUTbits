@@ -6,7 +6,7 @@ import { encryptState, decryptState } from './crypto-utils.js';
 import { isPersistableConnection } from './connection-utils.js';
 
 export class FileStore {
-    #state = { mints: {}, nostr_state: { nwc_info: {} }, activeMintUrl: null, counters: {}, dailySpend: {} };
+    #state = { mints: {}, nostr_state: { nwc_info: {} }, activeMintUrl: null, counters: {}, dailySpend: {}, reservations: {} };
     #passphrase;
     #stateFile;
     #writeLock = Promise.resolve();
@@ -29,6 +29,9 @@ export class FileStore {
             this.#state.nostr_state.nwc_info = restored.nostr_state?.nwc_info || {};
             this.#state.counters = restored.counters || {};
             this.#state.dailySpend = restored.dailySpend || {};
+            // A state file written before reservations were durable simply has
+            // no such key - an old wallet had nothing committed to restore.
+            this.#state.reservations = restored.reservations || {};
             // Migration: old flat proofs format
             var flatProofs = restored.proofs || restored.utxos || [];
             var hasMintProofs = Object.values(this.#state.mints).some(m => m.proofs?.length > 0);
@@ -68,6 +71,7 @@ export class FileStore {
             nostr_state: { nwc_info: nwcInfoClean },
             counters: this.#state.counters,
             dailySpend: this.#state.dailySpend,
+            reservations: this.#state.reservations,
         };
         var blob = encryptState(this.#passphrase, JSON.stringify(stateToSave));
         var tmpFile = this.#stateFile + '.tmp';
@@ -245,6 +249,34 @@ export class FileStore {
                 var d = k.split(':').pop();
                 if (d < date) delete this.#state.dailySpend[k];
             }
+            this.#flush();
+        });
+    }
+
+    // ── Payment Reservations ─────────────────────────────────────────
+    // Funds committed to an outgoing payment, owned by ledger.js. Open
+    // reservations only: settle, release and resolve delete their record.
+    // Whatever is still here at boot is a payment whose outcome was never
+    // learned, and comes back HELD.
+
+    async listReservations() {
+        // Detached copies. The ledger mutates its live reservation objects
+        // (hold flips `held`), and aliasing them into the state would make an
+        // unrelated flush write a change nobody asked to persist.
+        return Object.values(this.#state.reservations).map(r => ({ ...r }));
+    }
+
+    async setReservation(id, reservation) {
+        return this.#withLock(() => {
+            this.#state.reservations[String(id)] = { ...reservation, id: Number(id) };
+            this.#flush();
+        });
+    }
+
+    async deleteReservation(id) {
+        return this.#withLock(() => {
+            if (this.#state.reservations[String(id)] === undefined) return;
+            delete this.#state.reservations[String(id)];
             this.#flush();
         });
     }

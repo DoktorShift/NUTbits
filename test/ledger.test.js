@@ -19,14 +19,21 @@ import { createLedger, LedgerError } from '../ledger.js';
 var MINT = 'https://mint.example';
 
 // A store double that records writes so tests can assert the durable copy is
-// kept in step with the working copy.
+// kept in step with the working copy. `reservations` is a real durable copy:
+// the ledger writes through to it on every transition, so every test in this
+// file exercises the persistence path as well as the in-memory one.
 var makeStore = proofsByMint => {
     var writes = [];
+    var reservations = new Map();
     return {
         writes,
+        reservations,
         getProofs: async url => proofsByMint[url] || [],
         updateConnection: async (pubkey, fields) => { writes.push({ pubkey, fields }); },
         setProofs: (url, proofs) => { proofsByMint[url] = proofs; },
+        listReservations: async () => [...reservations.values()].map(r => ({ ...r })),
+        setReservation: async (id, record) => { reservations.set(Number(id), { ...record }); },
+        deleteReservation: async id => { reservations.delete(Number(id)); },
     };
 };
 
