@@ -1,7 +1,7 @@
 // NUTbits TUI - Right-side panel renderers
 // Each function returns an array of lines for the content panel
 
-import { c } from '../colors.js';
+import { c, stripAnsi } from '../colors.js';
 import { col } from './layout.js';
 import { sparkline, hbar, gauge, miniBar, brailleSparkline } from './charts.js';
 
@@ -175,10 +175,17 @@ export async function balancePanel(client) {
     var spendable = d.spendable_sats ?? Math.max(0, (d.total_sats || 0) - allocated - reserved);
 
     lines.push(`  ${c.dim}${'─'.repeat(70)}${c.reset}`);
-    lines.push(`  ${'Total'.padEnd(46)}${fmtSats(d.total_sats)}`);
-    if (allocated > 0) lines.push(`  ${c.muted}${'Allocated to connections'.padEnd(46)}${c.reset}${fmtSats(allocated)}`);
-    if (reserved > 0) lines.push(`  ${c.muted}${'Reserved for payments in flight'.padEnd(46)}${c.reset}${fmtSats(reserved)}`);
-    if (allocated > 0 || reserved > 0) lines.push(`  ${'Spendable'.padEnd(46)}${fmtSats(spendable)}`);
+    if (allocated > 0 || reserved > 0) {
+        // Right-aligned so the four figures read as a column. col() pads on the
+        // visible width, so the ANSI colour codes in fmtSats do not skew it.
+        var amount = value => ' '.repeat(Math.max(0, 14 - stripAnsi(value).length)) + value;
+        lines.push(`  ${'Total'.padEnd(46)}${amount(fmtSats(d.total_sats))}`);
+        if (allocated > 0) lines.push(`  ${c.muted}${'Allocated to connections'.padEnd(46)}${c.reset}${amount(fmtSats(allocated))}`);
+        if (reserved > 0) lines.push(`  ${c.muted}${'Reserved for payments in flight'.padEnd(46)}${c.reset}${amount(fmtSats(reserved))}`);
+        lines.push(`  ${'Spendable'.padEnd(46)}${amount(fmtSats(spendable))}`);
+    } else {
+        lines.push(`  ${'Total'.padEnd(46)}${fmtSats(d.total_sats)}`);
+    }
 
     // Balance trend sparkline
     var ds = getDs(client);
