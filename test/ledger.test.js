@@ -493,6 +493,47 @@ describe('allocation management', () => {
     });
 });
 
+// ── Revoked connections ────────────────────────────────────────────────────
+// A revoked connection is neither dedicated nor a shared spender. Every path
+// has to say so explicitly, or it falls through to the shared branch and is
+// handed the whole unallocated pool.
+
+describe('revoked connections', () => {
+    var revokedWorld = () => setup({
+        poolSats: 10_000,
+        connections: { gone: dedicatedConn(500, { revoked: true }), ops: sharedConn() },
+    });
+
+    test('cannot reserve - it is not silently treated as a shared spender', async () => {
+        var { ledger } = revokedWorld();
+        await rejects(ledger.reserve('gone', 100 * 1000), 'REVOKED');
+    });
+
+    test('reports a zero balance, not the shared pool', async () => {
+        var { ledger } = revokedWorld();
+        assert.equal(await ledger.balanceFor('gone'), 0);
+        // The shared pot is what it would wrongly have been shown.
+        assert.ok(await ledger.balanceFor('ops') > 0);
+    });
+
+    test('cannot be funded', async () => {
+        var { ledger } = revokedWorld();
+        await rejects(ledger.fund('gone', 100 * 1000), 'REVOKED');
+    });
+
+    test('can still be withdrawn from - that is the recovery path', async () => {
+        var { ledger, connections } = revokedWorld();
+        await ledger.withdraw('gone', 500 * 1000);
+        assert.equal(connections.gone.dedicated_balance_msat, 0, 'stranded funds stay recoverable');
+    });
+
+    test('revoking twice is a no-op, not a double release', async () => {
+        var { ledger } = setup({ poolSats: 10_000, connections: { alice: dedicatedConn(1000) } });
+        assert.equal(sats(await ledger.releaseAll('alice')), 1000);
+        assert.equal(await ledger.releaseAll('alice'), 0);
+    });
+});
+
 // ── Fee reserve ────────────────────────────────────────────────────────────
 
 describe('fee reserve', () => {

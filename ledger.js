@@ -202,6 +202,11 @@ export function createLedger({ store, config, log, getConnections, listMints }) 
     var reserve = (pubkey, netMsat) => withLedgerLock(async () => {
         assertMsat(netMsat, 'netMsat');
         var conn = connectionOf(pubkey);
+        // A revoked connection is neither dedicated nor a shared spender. Without
+        // this it would fall through to the shared branch and be handed the whole
+        // unallocated pool. handleEvent already refuses revoked connections, but
+        // the ledger owns this rule and must not depend on a caller enforcing it.
+        if (conn && conn.revoked) throw new LedgerError('REVOKED', 'connection is revoked');
         var dedicated = isDedicated(conn);
         var grossMsat = grossUp(netMsat);
 
@@ -350,6 +355,7 @@ export function createLedger({ store, config, log, getConnections, listMints }) 
         if (msat === 0) throw new LedgerError('INVALID_AMOUNT', 'amount must be positive');
         var conn = connectionOf(pubkey);
         if (!conn) throw new LedgerError('NOT_FOUND', 'connection not found');
+        if (conn.revoked) throw new LedgerError('REVOKED', 'cannot fund a revoked connection');
 
         var pool = await poolMsat();
         var available = pool - allocatedMsat() - reservedMsat();
@@ -367,6 +373,8 @@ export function createLedger({ store, config, log, getConnections, listMints }) 
         var conn = connectionOf(pubkey);
         if (!conn) throw new LedgerError('NOT_FOUND', 'connection not found');
 
+        // Deliberately allowed on a revoked connection: withdraw is the recovery
+        // path, and refusing it could strand funds left by older state.
         // Funds committed to an in-flight payment are not the operator's to take.
         var available = (conn.dedicated_balance_msat || 0) - reservedMsat(pubkey);
         if (msat > available) throw shortfall('allocation', available, msat);
@@ -421,6 +429,9 @@ export function createLedger({ store, config, log, getConnections, listMints }) 
      */
     var balanceFor = pubkey => withLedgerLock(async () => {
         var conn = connectionOf(pubkey);
+        // Revoked: its allocation went back to the pool, so it holds nothing -
+        // and must not be shown the shared pot in its place.
+        if (conn && conn.revoked) return 0;
         if (isDedicated(conn)) {
             return Math.max(0, (conn.dedicated_balance_msat || 0) - reservedMsat(pubkey));
         }

@@ -160,7 +160,7 @@ export function registerHandlers(router, ctx) {
     var ledgerError = e => {
         if (e && e.code === 'INSUFFICIENT_BALANCE') return apiError(400, e.message);
         if (e && e.code === 'NOT_FOUND') return apiError(404, e.message);
-        if (e && (e.code === 'INVALID_AMOUNT' || e.code === 'NOT_HELD')) return apiError(400, e.message);
+        if (e && (e.code === 'INVALID_AMOUNT' || e.code === 'NOT_HELD' || e.code === 'REVOKED')) return apiError(400, e.message);
         return e;
     };
 
