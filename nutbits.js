@@ -864,6 +864,20 @@ var nutbits = {
                 return { success: false, settled: null, error: reason };
             };
 
+            // The quote fitted the ledger's ceiling, but proof selection can hand
+            // over more than the quote asked for. Melting that would debit past
+            // the commitment, and the ledger can only absorb the difference by
+            // clamping - which takes it out of another connection's backing.
+            // Nothing has been melted yet, so this is still a clean refusal.
+            var committedSats = sumProofs(send);
+            if (maxMeltMsat !== undefined && (committedSats * 1000) > maxMeltMsat) {
+                await restoreProofs(send);
+                return notPaid(
+                    `proof selection needs ${committedSats} sats for a ${totalNeeded} sat payment, ` +
+                    `more than the ${Math.floor(maxMeltMsat / 1000)} sats committed`
+                );
+            }
+
             try {
                 var meltResult = await withMintTimeout(payWallet.meltProofsBolt11(meltQuote, send), 'melt');
                 if (meltResult.quote.state === 'PAID') {
