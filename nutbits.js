@@ -522,7 +522,6 @@ var nutbits = {
     // Sync versions for non-async contexts (uses cached proofs from last store read)
     _cachedBalance: 0,
     getBalanceSync: () => nutbits._cachedBalance,
-    getBalanceMsatSync: () => nutbits._cachedBalance * 1000,
     refreshBalance: async () => {
         nutbits._cachedBalance = sumProofs(await store.getProofs(mintManager.activeMintUrl));
         return nutbits._cachedBalance;
@@ -551,8 +550,15 @@ var nutbits = {
         var quoteWallet = getWalletForMint(quoteMintUrl);
         for (var attempt = 0; attempt < maxRetries; attempt++) {
             try {
-                var status = await quoteWallet.checkMintQuoteBolt11(quote.quote);
+                // Bounded: this is a read, so giving up on it costs nothing.
+                var status = await withMintTimeout(quoteWallet.checkMintQuoteBolt11(quote.quote), 'mint quote check');
                 if (status.state === MintQuoteState.PAID) {
+                    // NOT bounded, deliberately. Abandoning a mint mid-flight
+                    // can leave proofs issued that we never stored, and the
+                    // retry would use a fresh NUT-13 counter - different blinded
+                    // messages, so the mint refuses an already-issued quote and
+                    // the ecash is lost. A hang here blocks only this quote
+                    // (withQuoteLock is keyed per quote), not other payments.
                     var proofs = await quoteWallet.mintProofsBolt11(amountFromQuote(quote), quote.quote);
                     // NUT-12: verify DLEQ proofs
                     proofs = verifyProofsDleq(proofs, quoteWallet, quoteMintUrl);
@@ -772,11 +778,18 @@ var nutbits = {
                     }
                     await nutbits.refreshBalance();
                     log.info('payment succeeded', { preimage: meltResult.quote.payment_preimage, paid: amountSats, mint: payMintUrl });
+                    // What actually left the pool: the proofs we handed over,
+                    // less the change that came back. The caller must not
+                    // recompute this from the invoice amount - the mint quotes
+                    // its own figure, and any drift between the two is a debit
+                    // that does not match the proofs it is supposed to record.
+                    var changeSats = sumProofs(meltResult.change || []);
                     return {
                         success: true,
                         settled: true,
                         preimage: meltResult.quote.payment_preimage,
-                        fees_paid: (totalNeeded - amountSats - sumProofs(meltResult.change || [])) * 1000,
+                        spent_msat: (sumProofs(send) - changeSats) * 1000,
+                        fees_paid: (totalNeeded - amountSats - changeSats) * 1000,
                     };
                 }
 
@@ -1199,9 +1212,7 @@ var nutbits = {
                             var paid = await nutbits.payInvoice(invoice, evtAppPubkey, committedMsat - serviceFeeMsat);
                             return {
                                 settled: paid.success ? true : paid.settled,
-                                spentMsat: paid.success
-                                    ? (invoice_amt * 1000) + (paid.fees_paid || 0) + serviceFeeMsat
-                                    : 0,
+                                spentMsat: paid.success ? (paid.spent_msat || 0) + serviceFeeMsat : 0,
                                 value: paid,
                             };
                         });

@@ -220,29 +220,27 @@ export function registerHandlers(router, ctx) {
     // ── GET /api/v1/balance ──────────────────────────────────────────
 
     router.get('/api/v1/balance', async () => {
-        var mints = [];
-        var total = 0;
-        for (var url of mintManager.orderedMints) {
-            var proofs = await store.getProofs(url);
-            var sats = sumProofs(proofs);
-            total += sats;
-            var health = mintManager.mintHealth.get(url);
-            mints.push({
-                url,
-                sats,
-                proofs: proofs.length,
-                active: url === mintManager.activeMintUrl,
+        // One pass over the proofs. The ledger already reads every mint to
+        // compute the pool, so re-reading them here decrypted every proof twice
+        // on every poll.
+        var snap = await ledger.snapshot();
+        var mints = snap.mints.map(m => {
+            var health = mintManager.mintHealth.get(m.url);
+            return {
+                url: m.url,
+                sats: m.sats,
+                proofs: m.proofs,
+                active: m.url === mintManager.activeMintUrl,
                 healthy: health?.healthy ?? true,
-            });
-        }
+            };
+        });
 
         // total_sats and mints[] are unchanged - they are the raw pool. The
         // three new fields are the allocation view: what is claimed by
         // dedicated connections, what is committed to payments in flight, and
         // what is left for the operator to spend.
-        var snap = await ledger.snapshot();
         return {
-            total_sats: total,
+            total_sats: Math.floor(snap.pool_msat / 1000),
             allocated_sats: Math.floor(snap.allocated_msat / 1000),
             reserved_sats: Math.ceil(snap.reserved_msat / 1000),
             spendable_sats: Math.floor(snap.spendable_msat / 1000),
@@ -316,7 +314,8 @@ export function registerHandlers(router, ctx) {
         // Shared connections hold no allocation; their balance IS the shared
         // pot. Reading it live avoids the stale `balance` field, which only
         // ever tracked anything on the file backend and by aliasing at that.
-        var sharedMsat = (await ledger.snapshot()).spendable_msat;
+        var snap = await ledger.snapshot();
+        var sharedMsat = snap.spendable_msat;
         for (var [pk, info] of Object.entries(all)) {
             if (pk === '__api__') continue;
             if (info.revoked) continue;
@@ -327,6 +326,12 @@ export function registerHandlers(router, ctx) {
                 label: info.label || `connection-${idx - 1}`,
                 permissions: info.permissions || [],
                 balance_msat: info.dedicated ? (info.dedicated_balance_msat || 0) : sharedMsat,
+                // What an operator could withdraw right now - the allocation
+                // less anything committed to a payment still in flight. Without
+                // it every caller has to guess, and they all guessed globally.
+                withdrawable_msat: info.dedicated
+                    ? Math.max(0, (Number(info.dedicated_balance_msat) || 0) - (snap.reserved_by_connection[pk] || 0))
+                    : null,
                 tx_count: txCount,
                 relay: info.relay,
                 created_at: info.created_at || null,
@@ -1202,7 +1207,7 @@ export function registerHandlers(router, ctx) {
                 var paid = await nutbits.payInvoice(invoiceToPay, '__api__', committedMsat - (serviceFee * 1000));
                 return {
                     settled: paid.success ? true : paid.settled,
-                    spentMsat: paid.success ? (amountSats * 1000) + (paid.fees_paid || 0) + (serviceFee * 1000) : 0,
+                    spentMsat: paid.success ? (paid.spent_msat || 0) + (serviceFee * 1000) : 0,
                     value: paid,
                 };
             });
