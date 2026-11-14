@@ -187,7 +187,6 @@ Each NWC connection can optionally carry a Lightning Address (lud16). Apps that 
 
 ## How It Works
 
-<img src="assets/Inline_Explaining/flow.svg" alt="LNbits -> NWC -> NUTbits -> Cashu NUTs -> Mint -> Lightning -> Network" width="100%">
 
 1. NUTbits generates a keypair and creates an NWC connection string
 2. It subscribes to NWC request events (kind 23194) on configured Nostr relays
